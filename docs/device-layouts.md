@@ -79,3 +79,28 @@ OpenDeck currently supports `layoutVersion: 1`. Payloads with an unsupported ver
 - `controls`: droppable controls (`Keypad`, `Encoder`, `Infobar`) in either `"rect"` (`x`, `y`, `width`, `height`) or `"circle"` (`cx`, `cy`, `r`) shape. Positions must fall within the device's declared slot counts (`rows * columns + touchpoints` for `Keypad`, `encoders` for `Encoder`, `infobars` for `Infobar`); out-of-bounds, zero-sized, unsupported, or duplicate `(controller, position)` entries are ignored, and layouts with no remaining valid controls fall back to the legacy renderer.
 - `pixelWidth` / `pixelHeight`: optional render-resolution overrides on a control (falling back proportionally to the referenced surface's `pixelWidth` / `pixelHeight` when omitted) so non-square or mixed-resolution `Keypad` and `Infobar` controls can render at their native aspect ratio independently of layout display size. Note that `Encoder` `setImage` payloads currently still pass through OpenDeck's backend encoder layout renderer (200×100).
 - `position` stability & dynamic updates: OpenDeck keys profile slots by `(controller, position)` rather than visual `(x, y)` coordinates, so plugins upgrading from legacy grid registration to `layoutVersion: 1` preserve existing user profiles automatically as long as `position` indices remain unchanged. Re-sending `registerDevice` for an existing device ID updates the layout live and expands cached profile slot arrays if slot counts increase without discarding existing actions.
+
+## Capabilities (`capabilities`)
+
+Device plugins may also include an optional `capabilities` object in `registerDevice`:
+
+```json
+"capabilities": {
+  "batchImages": true,
+  "hasDisplay": true
+}
+```
+
+- `batchImages`: when `true`, OpenDeck may deliver synchronized multi-slot updates (such as deck background frames) as a single `setImages` event. Plugins that do not advertise `batchImages: true` automatically continue receiving individual `setImage` events.
+- `hasDisplay`: optional boolean (defaults to `true`). Set to `false` for display-less devices (foot pedals, non-LCD macro pads) so OpenDeck hides display-only UI such as deck backgrounds.
+
+```json
+{
+	"event": "setImages",
+	"device": "dev-example-001",
+	"images": [
+		{ "controller": "Keypad", "position": 0, "image": "data:image/jpeg;base64,..." },
+		{ "controller": "Encoder", "position": 0, "image": "data:image/jpeg;base64,..." }
+	]
+}
+```
