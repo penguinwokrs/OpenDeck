@@ -18,7 +18,16 @@ use tokio::net::{TcpListener, TcpStream};
 
 use anyhow::anyhow;
 use log::{error, warn};
+use serde::Serialize;
 use tokio::sync::{Mutex, RwLock};
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegisteredBackgroundSource {
+	pub plugin: String,
+	#[serde(flatten)]
+	pub spec: manifest::BackgroundSourceSpec,
+}
 
 pub enum PluginChildType {
 	Wine,
@@ -34,6 +43,7 @@ enum PluginInstance {
 }
 
 pub static DEVICE_NAMESPACES: LazyLock<RwLock<HashMap<String, String>>> = LazyLock::new(|| RwLock::new(HashMap::new()));
+pub static BACKGROUND_SOURCES: LazyLock<RwLock<Vec<RegisteredBackgroundSource>>> = LazyLock::new(|| RwLock::new(Vec::new()));
 static INSTANCES: LazyLock<Mutex<HashMap<String, PluginInstance>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub static PORT_BASE: LazyLock<u16> = LazyLock::new(|| {
@@ -152,6 +162,23 @@ pub async fn initialise_plugin(path: path::PathBuf, spawner_tx: mpsc::Sender<Spa
 
 	if let Some(namespace) = manifest.device_namespace {
 		DEVICE_NAMESPACES.write().await.insert(namespace, plugin_uuid.to_owned());
+	}
+
+	if !manifest.background_sources.is_empty() {
+		let mut sources = BACKGROUND_SOURCES.write().await;
+		sources.retain(|entry| entry.plugin != plugin_uuid);
+		for mut spec in manifest.background_sources {
+			if let Some(icon) = spec.icon.take() {
+				let icon_path = path.join(&icon);
+				let resolved = if icon_path.is_file() {
+					icon_path.to_string_lossy().into_owned()
+				} else {
+					convert_icon(icon_path.to_string_lossy().into_owned())
+				};
+				spec.icon = Some(resolved);
+			}
+			sources.push(RegisteredBackgroundSource { plugin: plugin_uuid.to_owned(), spec });
+		}
 	}
 
 	#[cfg(target_os = "windows")]
@@ -370,6 +397,8 @@ pub async fn deactivate_plugin(app: &AppHandle, uuid: &str) -> Result<(), anyhow
 	}
 
 	crate::application_watcher::stop_monitoring(uuid).await;
+	BACKGROUND_SOURCES.write().await.retain(|entry| entry.plugin != uuid);
+	crate::events::inbound::background_sources::cancel_for_plugin(uuid).await;
 
 	if let Some(instance) = INSTANCES.lock().await.remove(uuid) {
 		match instance {

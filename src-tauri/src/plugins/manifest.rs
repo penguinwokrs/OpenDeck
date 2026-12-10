@@ -2,8 +2,36 @@ use std::collections::HashMap;
 
 use crate::shared::Action;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_inline_default::serde_inline_default;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundSourceSpec {
+	#[serde(alias = "Id")]
+	pub id: String,
+
+	#[serde(alias = "Name")]
+	pub name: String,
+
+	#[serde(default, alias = "Placeholder")]
+	pub placeholder: String,
+
+	#[serde(default, alias = "ActionLabel")]
+	pub action_label: String,
+
+	#[serde(default, alias = "LoadingLabel")]
+	pub loading_label: String,
+
+	#[serde(default, alias = "Badges")]
+	pub badges: Vec<String>,
+
+	#[serde(default, alias = "Icon")]
+	pub icon: Option<String>,
+
+	#[serde(default, alias = "AccentColor")]
+	pub accent_color: Option<String>,
+}
 
 #[derive(Deserialize)]
 pub struct OS {
@@ -66,6 +94,9 @@ pub struct PluginManifest {
 
 	#[serde(alias = "HasSettingsInterface")]
 	pub has_settings_interface: Option<bool>,
+
+	#[serde(default, alias = "BackgroundSources")]
+	pub background_sources: Vec<BackgroundSourceSpec>,
 }
 
 pub fn read_manifest(base_path: &std::path::Path) -> Result<PluginManifest, anyhow::Error> {

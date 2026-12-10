@@ -4,9 +4,23 @@ use crate::shared::{Context, DEVICES, ProfileBackground, config_dir};
 use crate::store::profiles::acquire_locks_mut;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
+use serde::Serialize;
 use tauri::command;
+
+static NEXT_IMPORT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportedBackgroundSource {
+	pub path: String,
+	pub title: Option<String>,
+	pub media_type: Option<String>,
+	pub duration: Option<f64>,
+}
 
 fn prune_unused_files(dir: &Path, keep: Option<&Path>) {
 	let Ok(entries) = std::fs::read_dir(dir) else {
@@ -163,6 +177,79 @@ pub async fn stop_deck_background(device: String) {
 	crate::deck_background::stop_device(&device);
 }
 
+#[command]
+pub async fn list_background_sources() -> Vec<crate::plugins::RegisteredBackgroundSource> {
+	crate::plugins::BACKGROUND_SOURCES.read().await.clone()
+}
+
+const ALLOWED_BACKGROUND_EXTENSIONS: &[&str] = &["mp4", "webm", "mov", "m4v", "ogv", "gif", "png", "jpg", "jpeg", "webp", "bmp"];
+
+fn validate_plugin_background_path(output_dir: &Path, returned_path: &Path) -> Result<PathBuf, String> {
+	let dir_canon = output_dir.canonicalize().map_err(|err| format!("failed to resolve background output directory: {err}"))?;
+	let file_canon = returned_path.canonicalize().map_err(|err| format!("imported file could not be accessed: {err}"))?;
+	if !file_canon.is_file() {
+		return Err("plugin returned a path that is not a file".to_owned());
+	}
+	let rel = file_canon
+		.strip_prefix(&dir_canon)
+		.map_err(|_| "plugin returned a file outside the assigned background directory".to_owned())?;
+	let ext = file_canon.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
+	if !ALLOWED_BACKGROUND_EXTENSIONS.contains(&ext.as_str()) {
+		return Err(format!("unsupported background media extension '.{ext}'"));
+	}
+	Ok(output_dir.join(rel))
+}
+
+#[command]
+pub async fn import_background_from_source(device: String, profile: String, plugin: String, source_id: String, input: String) -> Result<ImportedBackgroundSource, Error> {
+	let registered = crate::plugins::BACKGROUND_SOURCES.read().await.iter().any(|entry| entry.plugin == plugin && entry.spec.id == source_id);
+	if !registered {
+		return Err(Error::new(format!("background source '{source_id}' from plugin '{plugin}' is not registered")));
+	}
+
+	let output_dir = background_asset_dir(&device, &profile);
+	tokio::fs::create_dir_all(&output_dir).await?;
+
+	let seq = NEXT_IMPORT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+	let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+	let request_id = format!("bgsrc-{now_ms}-{seq}");
+
+	let rx = crate::events::inbound::background_sources::register_pending(request_id.clone(), plugin.clone()).await;
+	if let Err(err) = crate::events::outbound::background_sources::import_background_source(&plugin, request_id.clone(), source_id, input, output_dir.to_string_lossy().into_owned()).await {
+		crate::events::inbound::background_sources::remove_pending(&request_id).await;
+		return Err(Error::new(format!("failed to send import request to plugin '{plugin}': {err}")));
+	}
+
+	let result = match tokio::time::timeout(Duration::from_secs(300), rx).await {
+		Ok(Ok(payload)) => payload,
+		Ok(Err(_)) => return Err(Error::new(format!("plugin '{plugin}' disconnected before completing import"))),
+		Err(_) => {
+			crate::events::inbound::background_sources::remove_pending(&request_id).await;
+			return Err(Error::new("background source import timed out".to_owned()));
+		}
+	};
+
+	if !result.ok {
+		return Err(Error::new(
+			result.error.filter(|msg| !msg.trim().is_empty()).unwrap_or_else(|| "plugin reported import failure".to_owned()),
+		));
+	}
+
+	let raw_path = result
+		.path
+		.filter(|p| !p.trim().is_empty())
+		.ok_or_else(|| Error::new("plugin succeeded without returning a media file path".to_owned()))?;
+	let returned_path = PathBuf::from(&raw_path);
+	let validated = validate_plugin_background_path(&output_dir, &returned_path).map_err(Error::new)?;
+
+	Ok(ImportedBackgroundSource {
+		path: validated.to_string_lossy().into_owned(),
+		title: result.title,
+		media_type: result.media_type,
+		duration: result.duration,
+	})
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -186,5 +273,26 @@ mod tests {
 		assert!(!active.exists());
 
 		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn rejects_plugin_paths_outside_output_dir_or_disallowed_extensions() {
+		let base = std::env::temp_dir().join(format!("opendeck-bg-sec-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&base);
+		let out_dir = base.join("background");
+		std::fs::create_dir_all(&out_dir).unwrap();
+
+		let valid = out_dir.join("clip.mp4");
+		let bad_ext = out_dir.join("payload.html");
+		let outside = base.join("escape.mp4");
+		std::fs::write(&valid, b"ok").unwrap();
+		std::fs::write(&bad_ext, b"<html></html>").unwrap();
+		std::fs::write(&outside, b"escape").unwrap();
+
+		assert!(validate_plugin_background_path(&out_dir, &valid).is_ok());
+		assert!(validate_plugin_background_path(&out_dir, &bad_ext).is_err());
+		assert!(validate_plugin_background_path(&out_dir, &outside).is_err());
+
+		let _ = std::fs::remove_dir_all(&base);
 	}
 }

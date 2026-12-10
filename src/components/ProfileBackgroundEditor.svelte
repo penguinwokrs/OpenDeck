@@ -5,6 +5,7 @@
 	import ArrowCounterClockwise from "phosphor-svelte/lib/ArrowCounterClockwise";
 	import CheckCircle from "phosphor-svelte/lib/CheckCircle";
 	import CircleNotch from "phosphor-svelte/lib/CircleNotch";
+	import CloudArrowDown from "phosphor-svelte/lib/CloudArrowDown";
 	import CornersOut from "phosphor-svelte/lib/CornersOut";
 	import Eye from "phosphor-svelte/lib/Eye";
 	import EyeSlash from "phosphor-svelte/lib/EyeSlash";
@@ -44,9 +45,26 @@
 	export let device: DeviceDescriptor;
 	export let profile: Profile;
 
+	type RegisteredBackgroundSource = {
+		plugin: string;
+		id: string;
+		name: string;
+		placeholder: string;
+		actionLabel: string;
+		loadingLabel: string;
+		badges: string[];
+		icon?: string | null;
+		accentColor?: string | null;
+	};
+
 	const FPS_PRESETS = [5, 10, 15, 20];
 
 	let saving = false;
+	let importingSource = false;
+	let backgroundSources: RegisteredBackgroundSource[] = [];
+	let activeSourceKey = "local";
+	let sourceInput = "";
+	let importedTitle = "";
 	let importedDuringSession = false;
 	let errorMessage = "";
 	let showKeyGuides = true;
@@ -91,13 +109,31 @@
 			loadedProfileKey = key;
 			importedDuringSession = false;
 			videoPaused = false;
+			activeSourceKey = "local";
+			sourceInput = "";
+			importedTitle = "";
 			draft = profile.background ? { ...defaultBackground(), ...profile.background } : defaultBackground();
 			draft.scale = clampBackgroundScale(draft.scale);
 			draft.offsetX = clampBackgroundOffset(draft.offsetX);
 			draft.offsetY = clampBackgroundOffset(draft.offsetY);
 			errorMessage = "";
+			refreshBackgroundSources();
 		}
 	}
+
+	async function refreshBackgroundSources() {
+		try {
+			const list: RegisteredBackgroundSource[] = await invoke("list_background_sources");
+			backgroundSources = Array.isArray(list) ? list : [];
+			if (activeSourceKey != "local" && !backgroundSources.some((s) => `${s.plugin}:${s.id}` == activeSourceKey)) {
+				activeSourceKey = "local";
+			}
+		} catch {
+			backgroundSources = [];
+		}
+	}
+
+	$: activeSource = backgroundSources.find((s) => `${s.plugin}:${s.id}` == activeSourceKey) ?? null;
 
 	$: explicitLayout = device ? getExplicitLayout(device) : null;
 	$: hasExplicitLayout = Boolean(explicitLayout);
@@ -161,10 +197,10 @@
 		if (event.key == "Escape") {
 			event.preventDefault();
 			event.stopPropagation();
-			if (!saving) closeEditor();
+			if (!saving && !importingSource) closeEditor();
 		} else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() == "s") {
 			event.preventDefault();
-			if (!saving) save();
+			if (!saving && !importingSource) save();
 		} else if (event.code == "Space" && !typing && isVideoPreview && previewUrl) {
 			event.preventDefault();
 			toggleVideoPlay();
@@ -226,6 +262,7 @@
 				sourcePath: selected,
 			});
 			importedDuringSession = true;
+			importedTitle = "";
 			draft = {
 				...draft,
 				enabled: true,
@@ -241,6 +278,69 @@
 			errorMessage = String(error?.description ?? error?.message ?? error);
 		} finally {
 			saving = false;
+		}
+	}
+
+	function sourceTabClasses(source: RegisteredBackgroundSource, selected: boolean): string {
+		if (!selected) return "text-neutral-400 hover:text-neutral-200";
+		if (source.accentColor == "red") return "bg-red-500/20 text-red-200 border border-red-500/35";
+		if (source.accentColor == "emerald") return "bg-emerald-500/20 text-emerald-200 border border-emerald-500/35";
+		return "bg-blue-500/20 text-blue-200 border border-blue-500/35";
+	}
+
+	function sourceButtonClasses(source: RegisteredBackgroundSource): string {
+		if (source.accentColor == "red") {
+			return "bg-red-600 hover:bg-red-500 text-white shadow-[0_3px_12px_rgba(220,38,38,0.35)]";
+		}
+		if (source.accentColor == "emerald") {
+			return "bg-emerald-600 hover:bg-emerald-500 text-white shadow-[0_3px_12px_rgba(16,185,129,0.35)]";
+		}
+		return "bg-blue-600 hover:bg-blue-500 text-white shadow-[0_3px_12px_rgba(37,99,235,0.35)]";
+	}
+
+	function sourceShimmerClasses(source: RegisteredBackgroundSource): string {
+		if (source.accentColor == "red") return "from-red-500 via-rose-400 to-red-500";
+		if (source.accentColor == "emerald") return "from-emerald-500 via-teal-400 to-emerald-500";
+		return "from-blue-500 via-cyan-400 to-blue-500";
+	}
+
+	async function importFromActiveSource() {
+		if (!device || !profile || !activeSource || saving || importingSource) return;
+		const input = sourceInput.trim();
+		if (!input) return;
+		errorMessage = "";
+		importedTitle = "";
+		importingSource = true;
+		try {
+			const imported: { path: string; title?: string | null; mediaType?: string | null; duration?: number | null } = await invoke(
+				"import_background_from_source",
+				{
+					device: device.id,
+					profile: profile.id,
+					plugin: activeSource.plugin,
+					sourceId: activeSource.id,
+					input,
+				},
+			);
+			importedDuringSession = true;
+			importedTitle = imported.title ?? "";
+			const resolvedMediaType =
+				imported.mediaType == "video" || imported.mediaType == "gif" || imported.mediaType == "image" ? imported.mediaType : detectMediaType(imported.path);
+			draft = {
+				...draft,
+				enabled: true,
+				source: imported.path,
+				mediaType: resolvedMediaType,
+				scale: 1,
+				offsetX: 0,
+				offsetY: 0,
+				startSec: null,
+				endSec: null,
+			};
+		} catch (error: any) {
+			errorMessage = String(error?.description ?? error?.message ?? error);
+		} finally {
+			importingSource = false;
 		}
 	}
 
@@ -473,7 +573,7 @@
 				type="button"
 				class="p-1.5 rounded-lg text-neutral-400 hover:text-neutral-100 hover:bg-neutral-700/80 transition-colors"
 				on:click={closeEditor}
-				disabled={saving}
+				disabled={saving || importingSource}
 				aria-label={$t("settings.close")}
 			>
 				<X size={18} />
@@ -690,22 +790,128 @@
 
 		<!-- Right column: Grouped Inspector Cards -->
 		<div class="space-y-3.5 min-w-0">
-			<!-- Card 1: Media Source -->
+			<!-- Card 1: Media Source (Local File + optional plugin BackgroundSources) -->
 			<div class="p-3.5 bg-neutral-900/75 border border-neutral-700/80 rounded-2xl shadow-sm space-y-3">
-				<div class="flex items-center space-x-1.5 text-[11px] font-semibold uppercase tracking-wider text-neutral-400">
-					<ImageIcon size={14} class="text-blue-400" />
-					<span>{$t("profile_background.section_source")}</span>
+				<div class="flex items-center justify-between gap-2 flex-wrap">
+					<div class="flex items-center space-x-1.5 text-[11px] font-semibold uppercase tracking-wider text-neutral-400">
+						<ImageIcon size={14} class="text-blue-400" />
+						<span>{$t("profile_background.section_source")}</span>
+					</div>
+
+					{#if backgroundSources.length > 0}
+						<div class="flex items-center flex-wrap p-0.5 bg-neutral-950 border border-neutral-800 rounded-lg text-[11px] gap-0.5">
+							<button
+								type="button"
+								class={`flex items-center justify-center space-x-1 px-2.5 py-1 rounded-md font-medium transition-all ${
+									activeSourceKey == "local" ? "bg-neutral-800 text-neutral-100 shadow-sm" : "text-neutral-400 hover:text-neutral-200"
+								}`}
+								on:click={() => (activeSourceKey = "local")}
+								disabled={importingSource}
+							>
+								<FileArrowUp size={12} />
+								<span>{$t("profile_background.source_local")}</span>
+							</button>
+							{#each backgroundSources as src (`${src.plugin}:${src.id}`)}
+								{@const srcKey = `${src.plugin}:${src.id}`}
+								{@const iconUrl = src.icon ? getBackgroundPreviewUrl(src.icon) : ""}
+								<button
+									type="button"
+									class={`flex items-center justify-center space-x-1 px-2.5 py-1 rounded-md font-medium transition-all ${sourceTabClasses(src, activeSourceKey == srcKey)}`}
+									on:click={() => {
+										activeSourceKey = srcKey;
+										errorMessage = "";
+									}}
+									disabled={saving || importingSource}
+								>
+									{#if iconUrl}
+										<img src={iconUrl} alt="" class="w-3.5 h-3.5 object-contain shrink-0" />
+									{:else}
+										<CloudArrowDown size={12} />
+									{/if}
+									<span>{src.name}</span>
+								</button>
+							{/each}
+						</div>
+					{/if}
 				</div>
 
-				<button
-					type="button"
-					class="w-full flex items-center justify-center space-x-2 px-3 py-2.5 text-xs font-medium bg-neutral-800 hover:bg-neutral-700 hover:border-blue-500/60 border border-neutral-600/80 rounded-xl text-neutral-100 transition-colors disabled:opacity-50"
-					on:click={chooseMedia}
-					disabled={saving}
-				>
-					<FileArrowUp size={15} class="text-blue-300" />
-					<span>{$t("profile_background.choose_media")}</span>
-				</button>
+				{#if !activeSource}
+					<button
+						type="button"
+						class="w-full flex items-center justify-center space-x-2 px-3 py-2.5 text-xs font-medium bg-neutral-800 hover:bg-neutral-700 hover:border-blue-500/60 border border-neutral-600/80 rounded-xl text-neutral-100 transition-colors disabled:opacity-50"
+						on:click={chooseMedia}
+						disabled={saving || importingSource}
+					>
+						<FileArrowUp size={15} class="text-blue-300" />
+						<span>{$t("profile_background.choose_media")}</span>
+					</button>
+				{:else}
+					<div class="space-y-2.5">
+						<div class="flex items-center space-x-1.5">
+							<div class="relative grow min-w-0">
+								<input
+									type="text"
+									bind:value={sourceInput}
+									placeholder={activeSource.placeholder || $t("profile_background.source_placeholder")}
+									class="w-full pl-3 pr-7 py-2 text-xs bg-neutral-950 border border-neutral-700 focus:border-blue-400/80 rounded-xl text-neutral-100 placeholder-neutral-500 focus:outline-none transition-colors"
+									disabled={saving || importingSource}
+									on:keydown={(event) => {
+										if (event.key == "Enter") importFromActiveSource();
+									}}
+								/>
+								{#if sourceInput && !importingSource}
+									<button
+										type="button"
+										class="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded text-neutral-500 hover:text-neutral-200 transition-colors"
+										on:click={() => (sourceInput = "")}
+										aria-label="Clear"
+									>
+										<X size={12} />
+									</button>
+								{/if}
+							</div>
+							<button
+								type="button"
+								class={`flex items-center space-x-1.5 px-3 py-2 text-xs font-semibold rounded-xl shrink-0 transition-all disabled:opacity-45 disabled:shadow-none ${sourceButtonClasses(activeSource)}`}
+								on:click={importFromActiveSource}
+								disabled={saving || importingSource || !sourceInput.trim()}
+							>
+								{#if importingSource}
+									<CircleNotch size={14} class="animate-spin" />
+									<span>{$t("profile_background.source_importing")}</span>
+								{:else}
+									<CloudArrowDown size={14} />
+									<span>{activeSource.actionLabel || $t("profile_background.source_import")}</span>
+								{/if}
+							</button>
+						</div>
+
+						{#if importingSource}
+							<div class="space-y-1.5 px-2.5 py-2 rounded-xl bg-neutral-950/90 border border-neutral-700/80">
+								<div class="flex items-center justify-between text-[11px] text-neutral-300">
+									<span>{activeSource.loadingLabel || $t("profile_background.source_importing")}</span>
+									<span class="text-[10px] text-neutral-500">{activeSource.name}</span>
+								</div>
+								<div class="h-1.5 w-full bg-neutral-800 rounded-full overflow-hidden">
+									<div class={`studio-shimmer-bar h-full bg-gradient-to-r ${sourceShimmerClasses(activeSource)} rounded-full`}></div>
+								</div>
+							</div>
+						{:else if activeSource.badges && activeSource.badges.length > 0}
+							<div class="flex items-center flex-wrap gap-1.5 text-[10px] text-neutral-400">
+								{#each activeSource.badges as badge}
+									<span class="px-1.5 py-0.5 rounded bg-neutral-950 border border-neutral-800">{badge}</span>
+								{/each}
+							</div>
+						{/if}
+
+						{#if importedTitle}
+							<div class="flex items-center space-x-1.5 px-2.5 py-1.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-[11px] text-emerald-300">
+								<CheckCircle size={13} weight="fill" class="shrink-0 text-emerald-400" />
+								<span class="truncate" title={importedTitle}>{importedTitle}</span>
+							</div>
+						{/if}
+					</div>
+				{/if}
 
 				{#if sourceFileName}
 					<div class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-neutral-950/80 border border-neutral-800 text-xs">
@@ -948,7 +1154,7 @@
 						type="button"
 						class="flex items-center space-x-1.5 px-3 py-1.5 text-xs font-medium text-red-300 bg-red-950/35 hover:bg-red-950/75 border border-red-800/55 rounded-xl transition-colors"
 						on:click={clearBackground}
-						disabled={saving}
+						disabled={saving || importingSource}
 					>
 						<Trash size={14} />
 						<span>{$t("profile_background.clear")}</span>
@@ -967,7 +1173,7 @@
 					type="button"
 					class="px-4 py-1.5 text-xs font-medium text-neutral-300 bg-neutral-700/90 hover:bg-neutral-600 rounded-xl transition-colors"
 					on:click={closeEditor}
-					disabled={saving}
+					disabled={saving || importingSource}
 				>
 					{$t("settings.close")}
 				</button>
@@ -975,7 +1181,7 @@
 					type="button"
 					class="flex items-center space-x-1.5 px-4 py-1.5 text-xs font-semibold bg-blue-600 hover:bg-blue-500 text-white rounded-xl shadow-[0_4px_14px_rgba(37,99,235,0.4)] transition-all disabled:opacity-50"
 					on:click={save}
-					disabled={saving}
+					disabled={saving || importingSource}
 				>
 					{#if saving}
 						<CircleNotch size={14} class="animate-spin" />
