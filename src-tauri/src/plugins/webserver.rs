@@ -1,17 +1,54 @@
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use tiny_http::{Header, Response, Server};
+use tiny_http::{Header, Method, Response, Server, StatusCode};
 
 fn mime(extension: &str) -> String {
-	match extension {
+	match extension.to_ascii_lowercase().as_str() {
 		"htm" | "html" | "xhtml" => "text/html".to_owned(),
 		"js" | "cjs" | "mjs" => "text/javascript".to_owned(),
 		"css" => "text/css".to_owned(),
-		"png" | "jpeg" | "gif" | "webp" => format!("image/{}", extension),
+		"png" | "jpeg" | "gif" | "webp" | "bmp" => format!("image/{}", extension.to_ascii_lowercase()),
 		"jpg" => "image/jpeg".to_owned(),
 		"svg" => "image/svg+xml".to_owned(),
+		"mp4" | "m4v" => "video/mp4".to_owned(),
+		"webm" => "video/webm".to_owned(),
+		"mov" => "video/quicktime".to_owned(),
+		"ogv" => "video/ogg".to_owned(),
 		_ => "application/octet-stream".to_owned(),
 	}
+}
+
+const MAX_OPEN_RANGE_CHUNK: u64 = 2 * 1024 * 1024;
+
+fn parse_byte_range(header_value: &str, total_len: u64) -> Option<(u64, u64)> {
+	if total_len == 0 {
+		return None;
+	}
+	let spec = header_value.trim().strip_prefix("bytes=")?;
+	let first = spec.split(',').next()?.trim();
+	let (start_str, end_str) = first.split_once('-')?;
+	if start_str.is_empty() {
+		let suffix: u64 = end_str.parse().ok()?;
+		if suffix == 0 {
+			return None;
+		}
+		let start = total_len.saturating_sub(suffix);
+		return Some((start, total_len - 1));
+	}
+	let start: u64 = start_str.parse().ok()?;
+	if start >= total_len {
+		return None;
+	}
+	let end = if end_str.is_empty() {
+		(start.saturating_add(MAX_OPEN_RANGE_CHUNK - 1)).min(total_len - 1)
+	} else {
+		end_str.parse::<u64>().ok()?.min(total_len - 1)
+	};
+	if end < start {
+		return None;
+	}
+	Some((start, end))
 }
 
 /// Start a simple webserver to serve files of plugins that run in a browser environment.
@@ -173,14 +210,110 @@ pub async fn init_webserver(prefix: PathBuf) {
 				response.add_header(content_type);
 				let _ = request.respond(response);
 			} else {
-				let mut response = Response::from_file(match tokio::fs::File::open(url).await {
-					Ok(file) => file.into_std().await,
-					Err(_) => continue,
+				let file_path = url;
+				let is_head = *request.method() == Method::Head;
+				let range_header = request
+					.headers()
+					.iter()
+					.find(|h| h.field.equiv("Range"))
+					.map(|h| h.value.as_str().to_owned());
+
+				tokio::task::spawn_blocking(move || {
+					let Ok(mut file) = std::fs::File::open(&file_path) else {
+						let _ = request.respond(Response::empty(404));
+						return;
+					};
+					let Ok(meta) = file.metadata() else {
+						let _ = request.respond(Response::empty(500));
+						return;
+					};
+					let total_len = meta.len();
+					let accept_ranges = Header {
+						field: "Accept-Ranges".parse().unwrap(),
+						value: "bytes".parse().unwrap(),
+					};
+					let vary_origin = Header {
+						field: "Vary".parse().unwrap(),
+						value: "Origin".parse().unwrap(),
+					};
+
+					if let Some(range_value) = range_header {
+						let Some((start, end)) = parse_byte_range(&range_value, total_len) else {
+							let mut response = Response::empty(StatusCode(416));
+							response.add_header(access_control_allow_origin);
+							response.add_header(Header {
+								field: "Content-Range".parse().unwrap(),
+								value: format!("bytes */{total_len}").parse().unwrap(),
+							});
+							let _ = request.respond(response);
+							return;
+						};
+						let chunk_len = end - start + 1;
+						let content_range = Header {
+							field: "Content-Range".parse().unwrap(),
+							value: format!("bytes {start}-{end}/{total_len}").parse().unwrap(),
+						};
+						if is_head {
+							let mut response = Response::empty(StatusCode(206));
+							response.add_header(access_control_allow_origin);
+							response.add_header(content_type);
+							response.add_header(accept_ranges);
+							response.add_header(content_range);
+							let _ = request.respond(response);
+							return;
+						}
+						if file.seek(SeekFrom::Start(start)).is_err() {
+							let _ = request.respond(Response::empty(500));
+							return;
+						}
+						let response = Response::new(
+							StatusCode(206),
+							vec![access_control_allow_origin, vary_origin, content_type, accept_ranges, content_range],
+							file.take(chunk_len),
+							Some(chunk_len as usize),
+							None,
+						);
+						let _ = request.respond(response);
+					} else if is_head {
+						let mut response = Response::empty(StatusCode(200));
+						response.add_header(access_control_allow_origin);
+						response.add_header(content_type);
+						response.add_header(accept_ranges);
+						let _ = request.respond(response);
+					} else {
+						let mut response = Response::from_file(file);
+						response.add_header(access_control_allow_origin);
+						response.add_header(vary_origin);
+						response.add_header(content_type);
+						response.add_header(accept_ranges);
+						let _ = request.respond(response);
+					}
 				});
-				response.add_header(access_control_allow_origin);
-				response.add_header(content_type);
-				let _ = request.respond(response);
 			}
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn parses_http_byte_ranges() {
+		assert_eq!(parse_byte_range("bytes=0-", 1000), Some((0, 999)));
+		assert_eq!(parse_byte_range("bytes=0-", 10 * 1024 * 1024), Some((0, MAX_OPEN_RANGE_CHUNK - 1)));
+		assert_eq!(parse_byte_range("bytes=0-1023", 500), Some((0, 499)));
+		assert_eq!(parse_byte_range("bytes=100-199", 1000), Some((100, 199)));
+		assert_eq!(parse_byte_range("bytes=-200", 1000), Some((800, 999)));
+		assert_eq!(parse_byte_range("bytes=1000-", 1000), None);
+		assert_eq!(parse_byte_range("bytes=500-100", 1000), None);
+	}
+
+	#[test]
+	fn detects_video_mime_types_case_insensitively() {
+		assert_eq!(mime("MP4"), "video/mp4");
+		assert_eq!(mime("webm"), "video/webm");
+		assert_eq!(mime("MOV"), "video/quicktime");
+		assert_eq!(mime("JPG"), "image/jpeg");
 	}
 }
