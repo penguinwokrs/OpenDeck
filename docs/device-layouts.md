@@ -77,3 +77,28 @@ OpenDeck currently supports `layoutVersion: 1`. Payloads with an unsupported ver
 - `canvas`: defines the logical coordinate system shared by `surfaces` and `controls`.
 - `surfaces`: optional physical regions. `kind` accepts `"display"` or `"touchstrip"` (`"touchpanel"` is also accepted as a backwards-compatible alias).
 - `controls`: droppable controls (`Keypad`, `Encoder`, `Infobar`) in either `"rect"` (`x`, `y`, `width`, `height`) or `"circle"` (`cx`, `cy`, `r`) shape. Optional `pixelWidth` / `pixelHeight` overrides allow non-square or mixed-resolution controls to declare their render resolution independently of layout size.
+
+## Batch Frame Transport (`capabilities.batchImages`)
+
+Device plugins may also include an optional `capabilities` object in `registerDevice`:
+
+```json
+"capabilities": {
+  "batchImages": true
+}
+```
+
+When `batchImages` is `true`, OpenDeck may deliver synchronized multi-slot updates (such as deck background frames) as a single `setImages` event:
+
+```json
+{
+  "event": "setImages",
+  "device": "n4-example-001",
+  "images": [
+    { "controller": "Keypad", "position": 0, "image": "data:image/jpeg;base64,..." },
+    { "controller": "Encoder", "position": 0, "image": "data:image/jpeg;base64,..." }
+  ]
+}
+```
+
+Plugins that do not advertise `batchImages: true` automatically continue receiving individual `setImage` events.

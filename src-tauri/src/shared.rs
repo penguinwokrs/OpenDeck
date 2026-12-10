@@ -124,6 +124,13 @@ pub enum DeviceLayoutControl {
 	},
 }
 
+#[derive(Clone, Default, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceCapabilities {
+	#[serde(default)]
+	pub batch_images: bool,
+}
+
 /// Rich device registration payload. Flattened `DeviceInfo` preserves full
 /// wire compatibility with existing plugins that send only top-level fields.
 #[serde_inline_default]
@@ -136,6 +143,8 @@ pub struct DeviceRegistration {
 	pub layout_version: Option<u8>,
 	#[serde_inline_default(None)]
 	pub layout: Option<DeviceLayout>,
+	#[serde_inline_default(None)]
+	pub capabilities: Option<DeviceCapabilities>,
 }
 
 /// Device metadata stored internally and emitted to the frontend.
@@ -149,6 +158,8 @@ pub struct DeviceDescriptor {
 	pub layout_version: Option<u8>,
 	#[serde_inline_default(None)]
 	pub layout: Option<DeviceLayout>,
+	#[serde_inline_default(None)]
+	pub capabilities: Option<DeviceCapabilities>,
 }
 
 impl From<DeviceRegistration> for DeviceDescriptor {
@@ -161,6 +172,7 @@ impl From<DeviceRegistration> for DeviceDescriptor {
 			device: value.device,
 			layout_version: layout.as_ref().map(|_| DEVICE_LAYOUT_VERSION),
 			layout,
+			capabilities: value.capabilities,
 		}
 	}
 }
@@ -805,5 +817,20 @@ mod layout_tests {
 		assert_eq!(bg.offset_y, 0.1);
 		assert_eq!(bg.start_sec, Some(12.5));
 		assert_eq!(bg.end_sec, Some(22.0));
+	}
+
+	#[test]
+	fn deserialises_batch_image_capability() {
+		let json = r#"{
+			"id": "n4-test",
+			"name": "Mirabox N4 Pro E",
+			"rows": 2,
+			"columns": 5,
+			"encoders": 4,
+			"type": 7,
+			"capabilities": { "batchImages": true }
+		}"#;
+		let desc = DeviceDescriptor::from(serde_json::from_str::<DeviceRegistration>(json).unwrap());
+		assert!(desc.capabilities.as_ref().is_some_and(|c| c.batch_images));
 	}
 }

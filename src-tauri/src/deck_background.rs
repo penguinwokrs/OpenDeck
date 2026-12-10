@@ -311,11 +311,9 @@ pub fn start(device_id: String, profile: String, frames: Vec<RgbaImage>, fps: u8
 					}
 				}
 
-				for (context, image) in rendered_slots {
-					if let Err(error) = crate::events::outbound::devices::write_image(context, image).await {
-						log::warn!("Failed to write deck background frame: {error}");
-						return;
-					}
+				if let Err(error) = crate::events::outbound::devices::write_image_batch(&device_for_task, rendered_slots).await {
+					log::warn!("Failed to write deck background frame batch: {error}");
+					return;
 				}
 			}
 
@@ -400,6 +398,7 @@ mod tests {
 					},
 				],
 			}),
+			capabilities: None,
 		};
 
 		let with_encoders = resolve_slot_rects(&descriptor, 0.2, true);
@@ -428,6 +427,7 @@ mod tests {
 			},
 			layout_version: None,
 			layout: None,
+			capabilities: None,
 		};
 		let rects = resolve_slot_rects(&descriptor, 0.2, true);
 		assert_eq!(rects.len(), 14);
