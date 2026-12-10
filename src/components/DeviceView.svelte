@@ -2,12 +2,24 @@
 	import type { ActionInstance } from "$lib/ActionInstance";
 	import type { Context } from "$lib/Context";
 	import type { DeviceDescriptor, DeviceLayout, DeviceLayoutControl, DeviceLayoutSurface } from "$lib/DeviceInfo";
-	import type { Profile } from "$lib/Profile";
+	import type { Profile, ProfileBackground } from "$lib/Profile";
 	import type { CopiedItem } from "$lib/propertyInspector";
+
+	import CircleNotch from "phosphor-svelte/lib/CircleNotch";
+	import WarningCircle from "phosphor-svelte/lib/WarningCircle";
 
 	import Key from "./Key.svelte";
 
-	import { getControlBounds, getExplicitLayout, isTouchStripSurface } from "$lib/deviceLayout";
+	import {
+		type BackgroundSyncStatus,
+		deviceSupportsBackground,
+		getBackgroundMediaBoxStyle,
+		getBackgroundPreviewUrl,
+		resolveEffectiveBackground,
+		resolveVideoTrimRange,
+		syncDeckBackground,
+	} from "$lib/deckBackground";
+	import { getControlBounds, getDeviceCanvasSize, getExplicitLayout, isTouchStripSurface } from "$lib/deviceLayout";
 	import { t } from "$lib/i18n";
 	import { inspectedInstance, inspectedParentAction } from "$lib/propertyInspector";
 
@@ -16,6 +28,7 @@
 
 	export let device: DeviceDescriptor;
 	export let profile: Profile;
+	export let deviceBackground: ProfileBackground | null = null;
 
 	export let selectedDevice: string;
 
@@ -116,6 +129,65 @@
 	let layoutViewportWidth = 0;
 	let layoutViewportHeight = 0;
 	$: explicitScale = explicitLayout ? calculateLayoutScale(explicitLayout, layoutViewportWidth, layoutViewportHeight) : 1;
+	$: effectiveBackground = resolveEffectiveBackground(profile?.background, deviceBackground);
+	$: backgroundActive = deviceSupportsBackground(device) && Boolean(effectiveBackground?.enabled && effectiveBackground?.source);
+	$: encoderBackgroundActive = backgroundActive && (effectiveBackground?.includeEncoders ?? true);
+	$: backgroundPreviewUrl = backgroundActive ? getBackgroundPreviewUrl(effectiveBackground?.source) : "";
+	let bgMediaWidth = 0;
+	let bgMediaHeight = 0;
+	let lastBgPreviewUrl = "";
+	$: if (backgroundPreviewUrl != lastBgPreviewUrl) {
+		lastBgPreviewUrl = backgroundPreviewUrl;
+		bgMediaWidth = 0;
+		bgMediaHeight = 0;
+	}
+	$: bgCanvasSize = device ? getDeviceCanvasSize(device) : { width: 800, height: 480 };
+	$: backgroundBoxStyle = getBackgroundMediaBoxStyle(bgMediaWidth, bgMediaHeight, bgCanvasSize.width, bgCanvasSize.height, effectiveBackground);
+	$: backgroundIsVideo = Boolean(
+		effectiveBackground && (effectiveBackground.mediaType == "video" || /\.(mp4|webm|mov|m4v|ogv)$/i.test(effectiveBackground.source)),
+	);
+	function handleBackgroundImageLoad(event: Event) {
+		const img = event.currentTarget as HTMLImageElement;
+		bgMediaWidth = img.naturalWidth;
+		bgMediaHeight = img.naturalHeight;
+	}
+
+	function handleBackgroundVideoMetadata(event: Event) {
+		const video = event.currentTarget as HTMLVideoElement;
+		bgMediaWidth = video.videoWidth;
+		bgMediaHeight = video.videoHeight;
+		if (Number.isFinite(video.duration) && video.duration > 0) {
+			const range = resolveVideoTrimRange(video.duration, effectiveBackground?.startSec, effectiveBackground?.endSec);
+			if (video.currentTime < range.start || video.currentTime >= range.end) {
+				video.currentTime = range.start;
+			}
+		}
+	}
+
+	function handleBackgroundVideoTimeUpdate(event: Event) {
+		const video = event.currentTarget as HTMLVideoElement;
+		if (!Number.isFinite(video.duration) || video.duration <= 0) return;
+		const range = resolveVideoTrimRange(video.duration, effectiveBackground?.startSec, effectiveBackground?.endSec);
+		if (video.currentTime < range.start - 0.05 || video.currentTime >= range.end) {
+			video.currentTime = range.start;
+		}
+	}
+
+	let lastBackgroundSyncKey = "";
+	let bgSyncStatus: BackgroundSyncStatus = { phase: "idle" };
+	$: {
+		const syncKey = JSON.stringify([device?.id, profile?.id, effectiveBackground ?? null]);
+		if (device && profile && syncKey != lastBackgroundSyncKey) {
+			lastBackgroundSyncKey = syncKey;
+			if (deviceSupportsBackground(device)) {
+				syncDeckBackground(device, profile, effectiveBackground, (status) => {
+					bgSyncStatus = status;
+				});
+			} else {
+				bgSyncStatus = { phase: "idle" };
+			}
+		}
+	}
 
 	// Grid navigation: track focused cell and compute row lengths for arrow key movement.
 	let focusedRow = 0;
@@ -362,10 +434,40 @@
 				style={`width: ${explicitLayout.canvas.width * explicitScale}px; height: ${explicitLayout.canvas.height * explicitScale}px;`}
 			>
 				<div
-					class="relative"
+					class="relative overflow-hidden rounded-3xl"
 					style={`width: ${explicitLayout.canvas.width}px; height: ${explicitLayout.canvas.height}px; transform: scale(${explicitScale}); transform-origin: top left;`}
 					role="rowgroup"
 				>
+					{#if backgroundActive && backgroundPreviewUrl}
+						{#if backgroundIsVideo}
+							<video
+								src={backgroundPreviewUrl}
+								crossorigin="anonymous"
+								class="absolute pointer-events-none opacity-65"
+								class:object-cover={bgMediaWidth == 0 && effectiveBackground?.fit != "contain"}
+								class:object-contain={bgMediaWidth == 0 && effectiveBackground?.fit == "contain"}
+								style={backgroundBoxStyle}
+								on:loadedmetadata={handleBackgroundVideoMetadata}
+								on:timeupdate={handleBackgroundVideoTimeUpdate}
+								autoplay
+								loop
+								muted
+								playsinline
+							/>
+						{:else}
+							<img
+								src={backgroundPreviewUrl}
+								crossorigin="anonymous"
+								alt=""
+								aria-hidden="true"
+								class="absolute pointer-events-none opacity-65"
+								class:object-cover={bgMediaWidth == 0 && effectiveBackground?.fit != "contain"}
+								class:object-contain={bgMediaWidth == 0 && effectiveBackground?.fit == "contain"}
+								style={backgroundBoxStyle}
+								on:load={handleBackgroundImageLoad}
+							/>
+						{/if}
+					{/if}
 					{#each (explicitLayout.surfaces ?? []).filter((surface) => surface.width > 0 && surface.height > 0 && isTouchStripSurface(surface)) as surface}
 						<div class="device-layout-surface device-layout-surface-touchpanel" style={surfaceStyle(surface)} aria-hidden="true"></div>
 					{/each}
@@ -389,6 +491,7 @@
 									displayHeight={getControlBounds(control).height}
 									directSize
 									isCircle={control.shape == "circle"}
+									backgroundActive={encoderBackgroundActive}
 									label={controlLabel(control)}
 									tabindex={flatIndexFromRowCol(focusedRow, focusedCol) === index ? 0 : -1}
 								/>
@@ -425,6 +528,7 @@
 									isTouchPoint={isTouchStripControl(control)}
 									isTouchPanelZone={isTouchStripControl(control)}
 									showButtonIndicator={showButtonIndicator(control)}
+									{backgroundActive}
 									label={controlLabel(control)}
 									tabindex={flatIndexFromRowCol(focusedRow, focusedCol) === index ? 0 : -1}
 								/>
@@ -434,7 +538,39 @@
 				</div>
 			</div>
 		{:else}
-			<div class="flex flex-col" role="rowgroup">
+			<div class="relative flex flex-col" role="rowgroup">
+				{#if backgroundActive && backgroundPreviewUrl}
+					<div class="absolute inset-0 overflow-hidden rounded-3xl pointer-events-none opacity-55">
+						{#if backgroundIsVideo}
+							<video
+								src={backgroundPreviewUrl}
+								crossorigin="anonymous"
+								class="absolute"
+								class:object-cover={bgMediaWidth == 0 && effectiveBackground?.fit != "contain"}
+								class:object-contain={bgMediaWidth == 0 && effectiveBackground?.fit == "contain"}
+								style={backgroundBoxStyle}
+								on:loadedmetadata={handleBackgroundVideoMetadata}
+								on:timeupdate={handleBackgroundVideoTimeUpdate}
+								autoplay
+								loop
+								muted
+								playsinline
+							/>
+						{:else}
+							<img
+								src={backgroundPreviewUrl}
+								crossorigin="anonymous"
+								alt=""
+								aria-hidden="true"
+								class="absolute"
+								class:object-cover={bgMediaWidth == 0 && effectiveBackground?.fit != "contain"}
+								class:object-contain={bgMediaWidth == 0 && effectiveBackground?.fit == "contain"}
+								style={backgroundBoxStyle}
+								on:load={handleBackgroundImageLoad}
+							/>
+						{/if}
+					</div>
+				{/if}
 				{#each { length: device.rows } as _, r}
 					<div class="flex flex-row" role="row">
 						{#each { length: device.columns } as _, c}
@@ -446,6 +582,7 @@
 								on:dragstart={(event) => handleDragStart(event, "Keypad", r * device.columns + c)}
 								{handlePaste}
 								size={device.id.startsWith("sd-") && device.rows == 4 && device.columns == 8 ? 192 : 144}
+								{backgroundActive}
 								label="{$t('device_view.key')} {String.fromCharCode(65 + r)}{c + 1}"
 								tabindex={focusedRow === r && focusedCol === c ? 0 : -1}
 							/>
@@ -464,6 +601,7 @@
 						on:dragstart={(event) => handleDragStart(event, "Encoder", i)}
 						{handlePaste}
 						size={device.id.startsWith("sd-") && device.rows == 4 && device.columns == 8 ? 192 : 144}
+						backgroundActive={encoderBackgroundActive}
 						label="{$t('device_view.encoder')} {i + 1}"
 						tabindex={focusedRow === encoderRowIndex && focusedCol === i ? 0 : -1}
 					/>
@@ -503,6 +641,30 @@
 						tabindex={focusedRow === touchpointRowIndex && focusedCol === i ? 0 : -1}
 					/>
 				{/each}
+			</div>
+		{/if}
+		{#if bgSyncStatus.phase == "extracting"}
+			{@const done = bgSyncStatus.done ?? 0}
+			{@const total = Math.max(1, bgSyncStatus.total ?? 1)}
+			{@const pct = Math.min(100, Math.round((done / total) * 100))}
+			<div
+				class="mt-3 px-4 py-2.5 bg-neutral-900/90 backdrop-blur-md border border-neutral-700/90 rounded-2xl shadow-[0_8px_24px_rgba(0,0,0,0.45)] w-80 space-y-2"
+			>
+				<div class="flex items-center justify-between text-xs text-neutral-200 tabular-nums">
+					<span class="flex items-center space-x-2">
+						<CircleNotch size={14} class="animate-spin text-blue-400" />
+						<span class="font-medium">{$t("profile_background.preparing")}</span>
+					</span>
+					<span class="text-blue-300 font-semibold">{done} / {total} ({pct}%)</span>
+				</div>
+				<div class="h-1.5 w-full bg-neutral-800 rounded-full overflow-hidden">
+					<div class="h-full bg-gradient-to-r from-blue-500 to-cyan-400 rounded-full transition-all duration-150" style={`width: ${pct}%;`}></div>
+				</div>
+			</div>
+		{:else if bgSyncStatus.phase == "error" && bgSyncStatus.message}
+			<div class="mt-3 flex items-center space-x-2 px-3.5 py-2 text-xs text-red-200 bg-red-950/85 border border-red-800/80 rounded-xl shadow-lg">
+				<WarningCircle size={15} class="text-red-400 shrink-0" />
+				<span>{bgSyncStatus.message}</span>
 			</div>
 		{/if}
 	</div>

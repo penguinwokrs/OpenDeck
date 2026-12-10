@@ -37,9 +37,12 @@ pub async fn set_selected_profile(device: String, id: String) -> Result<(), Erro
 	}
 
 	let selected_profile = locks.device_stores.get_selected_profile(&device)?;
+	let device_bg = locks.device_stores.get_device_background(&device).ok().flatten();
+	let mut old_profile_bg = None;
 
 	if selected_profile != id {
 		let old_profile = &locks.profile_stores.get_profile_store(&DEVICES.get(&device).unwrap(), &selected_profile)?.value;
+		old_profile_bg = old_profile.background.clone();
 		for instance in old_profile
 			.keys
 			.iter()
@@ -55,11 +58,19 @@ pub async fn set_selected_profile(device: String, id: String) -> Result<(), Erro
 				}
 			}
 		}
-		let _ = crate::events::outbound::devices::clear_screen(device.clone()).await;
 	}
 
 	// We must use the mutable version of get_profile_store in order to create the store if it does not exist.
 	let store = locks.profile_stores.get_profile_store_mut(&DEVICES.get(&device).unwrap(), &id).await?;
+	if selected_profile != id {
+		let old_effective = crate::events::frontend::backgrounds::resolve_effective_background(old_profile_bg.as_ref(), device_bg.as_ref());
+		let new_effective = crate::events::frontend::backgrounds::resolve_effective_background(store.value.background.as_ref(), device_bg.as_ref());
+		let seamless_bg = new_effective.is_some_and(|bg| bg.enabled && !bg.source.is_empty()) && old_effective == new_effective;
+		if !seamless_bg || !crate::deck_background::switch_profile(&device, id.clone()) {
+			crate::deck_background::stop_device(&device);
+			let _ = crate::events::outbound::devices::clear_screen(device.clone()).await;
+		}
+	}
 	let new_profile = &store.value;
 	for instance in new_profile
 		.keys
