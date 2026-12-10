@@ -74,7 +74,7 @@ pub async fn cleanup_unused_background_assets(device: String, profile: String) -
 	Ok(())
 }
 
-fn background_asset_dir(device: &str, profile: &str) -> std::path::PathBuf {
+pub(crate) fn background_asset_dir(device: &str, profile: &str) -> std::path::PathBuf {
 	#[cfg(target_os = "windows")]
 	let profile_segment = profile.replace('/', "\\");
 	#[cfg(not(target_os = "windows"))]

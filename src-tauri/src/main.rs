@@ -88,6 +88,7 @@ async fn main() {
 			frontend::backgrounds::upload_background_frames,
 			frontend::backgrounds::update_slot_foreground,
 			frontend::backgrounds::stop_deck_background,
+			frontend::youtube_background::import_youtube_background,
 			frontend::images::decode_animated_image,
 			frontend::images::update_animated_image,
 			frontend::instances::create_instance,

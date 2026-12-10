@@ -5,6 +5,7 @@ pub mod plugins;
 pub mod profiles;
 pub mod property_inspector;
 pub mod settings;
+pub mod youtube_background;
 
 use crate::shared::{CATEGORIES, Category, DEVICES, DeviceDescriptor};
 
