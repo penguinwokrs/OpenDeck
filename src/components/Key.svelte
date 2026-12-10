@@ -46,6 +46,7 @@
 	export let displayWidth: number | undefined = undefined;
 	export let displayHeight: number | undefined = undefined;
 	export let directSize: boolean = false;
+	export let backgroundActive: boolean = false;
 	let pressed: boolean = false;
 
 	let state: ActionState | undefined;
@@ -216,6 +217,7 @@
 		showOk: boolean,
 		showAlert: boolean,
 		rotation: number | undefined,
+		backgroundActive: boolean,
 	) {
 		const generation = ++renderGeneration;
 		stopPreview();
@@ -227,7 +229,10 @@
 			try {
 				const ctx = canvas?.getContext("2d");
 				if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
-				if (active) await invoke("update_image", { context, image: null });
+				if (active && context) {
+					if (backgroundActive) await invoke("update_slot_foreground", { context, image: null });
+					else await invoke("update_image", { context, image: null });
+				}
 			} finally {
 				unlock();
 			}
@@ -235,7 +240,7 @@
 		}
 
 		const fallback = sl.action.states[sl.current_state]?.image ?? sl.action.icon;
-		const frames = state ? await getAnimationFrames((state.image_override ?? state.image) || fallback) : null;
+		const frames = !backgroundActive && state ? await getAnimationFrames((state.image_override ?? state.image) || fallback) : null;
 		if (generation != renderGeneration) return;
 
 		if (!state || !frames || !canvas) {
@@ -243,7 +248,7 @@
 			previewIndex = 0;
 			const unlock = await lock.lock();
 			try {
-				if (state && canvas) await renderImage(canvas, context, state, fallback, showOk, showAlert, true, active, pressed, rotation);
+				if (state && canvas) await renderImage(canvas, context, state, fallback, showOk, showAlert, true, active, pressed, rotation, backgroundActive);
 			} finally {
 				unlock();
 			}
@@ -272,7 +277,7 @@
 		};
 		showFrame();
 	}
-	$: draw(slot, state, canvas, context, active, pressed, showOk, showAlert, $settings?.rotation);
+	$: draw(slot, state, canvas, context, active, pressed, showOk, showAlert, $settings?.rotation, backgroundActive);
 
 	function clearAndRedraw() {
 		canvas?.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
@@ -312,7 +317,7 @@
 		class:outline-solid={showCanvasOutline}
 		class:rounded-full!={roundedFull}
 		class:rounded-lg!={context?.controller == "Infobar"}
-		class:bg-black={slot != null}
+		class:bg-black={slot != null && !backgroundActive}
 		{width}
 		{height}
 		draggable={slot != null}

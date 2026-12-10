@@ -1,13 +1,16 @@
 <script lang="ts">
-	import type { DeviceInfo } from "$lib/DeviceInfo";
+	import type { DeviceDescriptor } from "$lib/DeviceInfo";
 	import type { Profile } from "$lib/Profile";
 
 	import Browsers from "phosphor-svelte/lib/Browsers";
 	import Copy from "phosphor-svelte/lib/Copy";
+	import FilmStrip from "phosphor-svelte/lib/FilmStrip";
 	import FloppyDisk from "phosphor-svelte/lib/FloppyDisk";
+	import Image from "phosphor-svelte/lib/Image";
 	import Pencil from "phosphor-svelte/lib/Pencil";
 	import Trash from "phosphor-svelte/lib/Trash";
 	import Popup from "./Popup.svelte";
+	import ProfileBackgroundEditor from "./ProfileBackgroundEditor.svelte";
 
 	import { t } from "$lib/i18n";
 	import { inspectedInstance } from "$lib/propertyInspector";
@@ -18,7 +21,7 @@
 
 	let folders: { [name: string]: string[] } = {};
 	let value: string;
-	async function getProfiles(device: DeviceInfo) {
+	async function getProfiles(device: DeviceDescriptor) {
 		let profiles: string[] = await invoke("get_profiles", { device: device.id });
 		folders = {};
 		for (const id of profiles) {
@@ -31,7 +34,7 @@
 		oldValue = value;
 	}
 
-	export let device: DeviceInfo;
+	export let device: DeviceDescriptor;
 	getProfiles(device);
 
 	export let profile: Profile;
@@ -156,6 +159,7 @@
 	}
 
 	let showPopup: boolean = false;
+	let showBackgroundEditor: boolean = false;
 	let nameInput: HTMLInputElement;
 
 	let showApplicationManager: boolean = false;
@@ -191,32 +195,65 @@
 		measure.textContent = value.includes("/") ? value.split("/")[1] : value;
 		selectWidth = measure.offsetWidth + 18;
 	}
+	$: bgActive = Boolean(profile?.background?.enabled && profile?.background?.source);
+	$: bgIsVideo = Boolean(
+		profile?.background?.source &&
+			(profile?.background?.mediaType == "video" || /\.(mp4|webm|mov|m4v|ogv)$/i.test(profile.background.source)),
+	);
 </script>
 
-<div class="select-profile-wrapper">
-	<span bind:this={measure} class="invisible fixed whitespace-pre pointer-events-none" aria-hidden="true"></span>
-	<select bind:value style:width="{selectWidth}px" aria-label={$t("profile_manager.label")}>
-		{#each Object.entries(folders).sort() as [id, profiles]}
-			{#if id && profiles.length}
-				<optgroup label={id}>
+<div class="flex flex-row items-center space-x-2">
+	<div class="select-profile-wrapper">
+		<span bind:this={measure} class="invisible fixed whitespace-pre pointer-events-none" aria-hidden="true"></span>
+		<select bind:value style:width="{selectWidth}px" aria-label={$t("profile_manager.label")}>
+			{#each Object.entries(folders).sort() as [id, profiles]}
+				{#if id && profiles.length}
+					<optgroup label={id}>
+						{#each profiles.sort() as profile}
+							<option value={profile}>{profile.split("/")[1]}</option>
+						{/each}
+					</optgroup>
+				{:else}
 					{#each profiles.sort() as profile}
-						<option value={profile}>{profile.split("/")[1]}</option>
+						<option value={profile}>{profile}</option>
 					{/each}
-				</optgroup>
-			{:else}
-				{#each profiles.sort() as profile}
-					<option value={profile}>{profile}</option>
-				{/each}
-			{/if}
-		{/each}
-		<option value="opendeck_edit_profiles">{$t("profile_manager.edit")}</option>
-	</select>
+				{/if}
+			{/each}
+			<option value="opendeck_edit_profiles">{$t("profile_manager.edit")}</option>
+		</select>
+	</div>
+
+	<button
+		type="button"
+		class={`relative flex items-center space-x-1.5 px-2.5 py-0.5 text-xs font-medium rounded-full border transition-all ${
+			bgActive
+				? "bg-blue-500/15 hover:bg-blue-500/25 border-blue-400/50 text-blue-200 shadow-[0_0_10px_rgba(59,130,246,0.18)]"
+				: "bg-neutral-800/80 hover:bg-neutral-700/90 border-neutral-700 hover:border-neutral-500 text-neutral-400 hover:text-neutral-200"
+		}`}
+		on:click={() => (showBackgroundEditor = true)}
+		title={$t("profile_background.title")}
+		aria-label={$t("profile_background.title")}
+	>
+		{#if bgIsVideo && bgActive}
+			<FilmStrip size={13} class="text-blue-300" />
+		{:else}
+			<Image size={13} />
+		{/if}
+		<span>{$t("profile_background.short_button")}</span>
+		{#if bgActive}
+			<span class="relative flex h-1.5 w-1.5">
+				<span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-60"></span>
+				<span class="relative inline-flex rounded-full h-1.5 w-1.5 bg-emerald-400"></span>
+			</span>
+		{/if}
+	</button>
 </div>
 
 <svelte:window
 	on:keydown={(event) => {
 		if (event.key == "Escape") {
-			if (showApplicationManager) showApplicationManager = false;
+			if (showBackgroundEditor) return;
+			else if (showApplicationManager) showApplicationManager = false;
 			else if (renamingProfile) renamingProfile = null;
 			else showPopup = false;
 		}
@@ -247,6 +284,22 @@
 			class="px-4 text-neutral-300 bg-neutral-900 hover:bg-neutral-800 transition-colors border-r border-y border-neutral-600 rounded-r-lg"
 		>
 			{$t("profile_manager.create")}
+		</button>
+
+		<button
+			class={`ml-2 px-3 flex items-center space-x-1.5 text-sm transition-colors border rounded-lg ${
+				profile?.background?.enabled && profile?.background?.source
+					? "bg-blue-600/20 border-blue-500/60 text-blue-200"
+					: "bg-neutral-900 hover:bg-neutral-800 border-neutral-600 text-neutral-300"
+			}`}
+			on:click={() => (showBackgroundEditor = true)}
+			title={$t("profile_background.title")}
+			aria-label={$t("profile_background.title")}
+		>
+			<Image size={20} />
+			{#if profile?.background?.enabled && profile?.background?.source}
+				<span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
+			{/if}
 		</button>
 
 		<button
@@ -387,3 +440,7 @@
 		</tr>
 	</table>
 </Popup>
+
+{#if profile}
+	<ProfileBackgroundEditor bind:show={showBackgroundEditor} {device} bind:profile />
+{/if}

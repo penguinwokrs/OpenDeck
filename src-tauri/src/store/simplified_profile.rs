@@ -1,6 +1,6 @@
 //! Duplicates of many structs to facilitate saving profiles to disk in a format that can be transferred between devices or systems.
 
-use crate::shared::{Action, ActionContext, ActionInstance, ActionState, Profile};
+use crate::shared::{Action, ActionContext, ActionInstance, ActionState, Profile, ProfileBackground};
 
 use std::{
 	fs,
@@ -210,14 +210,27 @@ pub struct DiskProfile {
 	pub sliders: Vec<Option<DiskActionInstance>>,
 	#[serde(default)]
 	pub infobars: Vec<Option<DiskActionInstance>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub background: Option<ProfileBackground>,
 }
 
 impl From<&Profile> for DiskProfile {
 	fn from(value: &Profile) -> Self {
+		let config_dir = crate::shared::config_dir();
+		let background = value.background.clone().map(|mut bg| {
+			let source_path = Path::new(&bg.source);
+			if source_path.starts_with(&config_dir) {
+				bg.source = source_path.strip_prefix(&config_dir).unwrap().to_slash_lossy().into_owned();
+			} else if !bg.source.is_empty() && !bg.source.starts_with("data:") {
+				bg.source = source_path.to_slash_lossy().into_owned();
+			}
+			bg
+		});
 		Self {
 			keys: value.keys.clone().into_iter().map(|x| x.map(|v| v.into())).collect(),
 			sliders: value.sliders.clone().into_iter().map(|x| x.map(|v| v.into())).collect(),
 			infobars: value.infobars.clone().into_iter().map(|x| x.map(|v| v.into())).collect(),
+			background,
 		}
 	}
 }
@@ -225,15 +238,25 @@ impl From<&Profile> for DiskProfile {
 impl DiskProfile {
 	fn into_profile(self, path: &Path) -> Profile {
 		let config_dir = crate::shared::config_dir();
-		let mut iter = path.strip_prefix(config_dir).unwrap().iter();
+		let mut iter = path.strip_prefix(&config_dir).unwrap().iter();
 		let _ = iter.nth(1);
 		let mut id = iter.map(|x| x.to_string_lossy()).collect::<Vec<_>>().join("/");
 		id = id[..id.len() - 5].to_owned();
+		let background = self.background.map(|mut bg| {
+			if !bg.source.is_empty() && !bg.source.starts_with("data:") && !bg.source.starts_with("http://") && !bg.source.starts_with("https://") {
+				let candidate = PathBuf::from_slash(&bg.source);
+				if candidate.is_relative() {
+					bg.source = config_dir.join(candidate).to_string_lossy().into_owned();
+				}
+			}
+			bg
+		});
 		Profile {
 			id,
 			keys: self.keys.into_iter().map(|x| x.map(|v| v.into_action_instance(path))).collect(),
 			sliders: self.sliders.into_iter().map(|x| x.map(|v| v.into_action_instance(path))).collect(),
 			infobars: self.infobars.into_iter().map(|x| x.map(|v| v.into_action_instance(path))).collect(),
+			background,
 
 			stale: false,
 		}

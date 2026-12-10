@@ -38,6 +38,7 @@ impl ProfileStores {
 				keys: Vec::new(),
 				sliders: Vec::new(),
 				infobars: Vec::new(),
+				background: None,
 
 				stale: false,
 			};
@@ -164,8 +165,17 @@ impl ProfileStores {
 			}
 		}
 
-		// Reload the new profile
-		self.get_profile_store_mut(device, new_id).await?;
+		// Reload the new profile and rewrite any background asset path moved with the images folder.
+		let store = self.get_profile_store_mut(device, new_id).await?;
+		if let Some(background) = store.value.background.as_mut() {
+			let source_path = std::path::Path::new(&background.source);
+			if source_path.starts_with(&old_images_path)
+				&& let Ok(rel) = source_path.strip_prefix(&old_images_path)
+			{
+				background.source = new_images_path.join(rel).to_string_lossy().into_owned();
+				store.save()?;
+			}
+		}
 
 		Ok(())
 	}

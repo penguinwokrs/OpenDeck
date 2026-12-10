@@ -50,6 +50,7 @@ export async function renderImage(
 	active: boolean,
 	pressed: boolean,
 	rotation?: number,
+	transparentBackground: boolean = false,
 ) {
 	// Create canvas
 	let scale = 1;
@@ -178,7 +179,14 @@ export async function renderImage(
 
 	context.restore();
 
-	if (active && slotContext) setTimeout(async () => await invoke("update_image", { context: slotContext, image: canvas.toDataURL("image/jpeg") }), 10);
+	if (active && slotContext) {
+		if (transparentBackground) {
+			const png = canvas.toDataURL("image/png");
+			setTimeout(async () => await invoke("update_slot_foreground", { context: slotContext, image: png }), 10);
+		} else {
+			setTimeout(async () => await invoke("update_image", { context: slotContext, image: canvas.toDataURL("image/jpeg") }), 10);
+		}
+	}
 }
 
 export async function resizeImage(source: string): Promise<string | undefined> {
