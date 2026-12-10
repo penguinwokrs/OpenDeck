@@ -3,6 +3,7 @@
 
 mod animations;
 mod application_watcher;
+mod deck_background;
 mod device_sleep;
 mod elgato;
 mod encoder_layouts;
@@ -80,6 +81,13 @@ async fn main() {
 			frontend::get_application_profiles,
 			frontend::set_application_profiles,
 			frontend::get_fonts,
+			frontend::backgrounds::set_profile_background,
+			frontend::backgrounds::cleanup_unused_background_assets,
+			frontend::backgrounds::import_background_asset,
+			frontend::backgrounds::save_background_asset,
+			frontend::backgrounds::upload_background_frames,
+			frontend::backgrounds::update_slot_foreground,
+			frontend::backgrounds::stop_deck_background,
 			frontend::images::decode_animated_image,
 			frontend::images::update_animated_image,
 			frontend::instances::create_instance,
