@@ -10,6 +10,7 @@
 	import Trash from "phosphor-svelte/lib/Trash";
 	import InstanceEditor from "./InstanceEditor.svelte";
 
+	import { type AnimationFrame, getAnimationFrames } from "$lib/animation";
 	import { t } from "$lib/i18n";
 	import { copiedItem, inspectedInstance, inspectedParentAction, openContextMenu } from "$lib/propertyInspector";
 	import { CanvasLock, renderImage } from "$lib/rendererHelper";
@@ -17,7 +18,7 @@
 
 	import { invoke } from "@tauri-apps/api/core";
 	import { listen } from "@tauri-apps/api/event";
-	import { tick } from "svelte";
+	import { onDestroy, tick } from "svelte";
 
 	export let context: Context | null;
 	export let label: string = "";
@@ -159,9 +160,69 @@
 	// Canvas resolution defaults to a square `size`, but rectangular controllers (e.g. the Neo's infobar) can override this.
 	export let width: number = size;
 	export let height: number = size;
-	$: (async () => {
+	type RenderedFrame = { canvas: HTMLCanvasElement; image: string; delay: number };
+	type RenderedAnimation = { frames: AnimationFrame[]; options: string; rendered: RenderedFrame[] };
+	let renderGeneration = 0;
+	let previewTimer: ReturnType<typeof setTimeout> | undefined;
+	let previewIndex = 0;
+	let renderedAnimations: RenderedAnimation[] = [];
+
+	function stopPreview() {
+		clearTimeout(previewTimer);
+		previewTimer = undefined;
+	}
+
+	onDestroy(() => {
+		renderGeneration++;
+		stopPreview();
+	});
+
+	async function renderAnimation(
+		frames: AnimationFrame[],
+		canvas: HTMLCanvasElement,
+		state: ActionState,
+		fallback: string | undefined,
+		showOk: boolean,
+		showAlert: boolean,
+		pressed: boolean,
+		rotation: number | undefined,
+	): Promise<RenderedFrame[]> {
+		const options = JSON.stringify([{ ...state, image: null, image_override: null }, showOk, showAlert, pressed, rotation, canvas.width, canvas.height]);
+		const cached = renderedAnimations.find((animation) => animation.frames == frames && animation.options == options);
+		if (cached) {
+			renderedAnimations = [cached, ...renderedAnimations.filter((animation) => animation != cached)];
+			return cached.rendered;
+		}
+
+		const rendered: RenderedFrame[] = [];
+		for (const frame of frames) {
+			const frameCanvas = document.createElement("canvas");
+			frameCanvas.width = canvas.width;
+			frameCanvas.height = canvas.height;
+			await renderImage(frameCanvas, null, { ...state, image_override: frame.image }, fallback, showOk, showAlert, false, false, pressed, rotation);
+			rendered.push({ canvas: frameCanvas, image: frameCanvas.toDataURL("image/jpeg"), delay: frame.delay });
+		}
+		renderedAnimations = [{ frames, options, rendered }, ...renderedAnimations].slice(0, 2);
+		return rendered;
+	}
+
+	async function draw(
+		slot: ActionInstance | null,
+		state: ActionState | undefined,
+		canvas: HTMLCanvasElement,
+		context: Context | null,
+		active: boolean,
+		pressed: boolean,
+		showOk: boolean,
+		showAlert: boolean,
+		rotation: number | undefined,
+	) {
+		const generation = ++renderGeneration;
+		stopPreview();
+
 		const sl = structuredClone(slot);
 		if (!sl) {
+			renderedAnimations = [];
 			const unlock = await lock.lock();
 			try {
 				const ctx = canvas?.getContext("2d");
@@ -170,16 +231,48 @@
 			} finally {
 				unlock();
 			}
-		} else {
+			return;
+		}
+
+		const fallback = sl.action.states[sl.current_state]?.image ?? sl.action.icon;
+		const frames = state ? await getAnimationFrames((state.image_override ?? state.image) || fallback) : null;
+		if (generation != renderGeneration) return;
+
+		if (!state || !frames || !canvas) {
+			renderedAnimations = [];
+			previewIndex = 0;
 			const unlock = await lock.lock();
 			try {
-				let fallback = sl.action.states[sl.current_state]?.image ?? sl.action.icon;
-				if (state && canvas) await renderImage(canvas, context, state, fallback, showOk, showAlert, true, active, pressed, $settings?.rotation);
+				if (state && canvas) await renderImage(canvas, context, state, fallback, showOk, showAlert, true, active, pressed, rotation);
 			} finally {
 				unlock();
 			}
+			return;
 		}
-	})();
+
+		if (!renderedAnimations.some((animation) => animation.frames == frames)) previewIndex = 0;
+		const rendered = await renderAnimation(frames, canvas, state, fallback, showOk, showAlert, pressed, rotation);
+		if (generation != renderGeneration) return;
+
+		if (active && context) {
+			const outboundFrames = (context.controller == "Encoder" ? rendered.slice(0, 1) : rendered).map(({ image, delay }) => ({ image, delay }));
+			setTimeout(async () => await invoke("update_animated_image", { context, frames: outboundFrames }), 10);
+		}
+
+		const ctx = canvas.getContext("2d");
+		const showFrame = () => {
+			if (generation != renderGeneration || !ctx) return;
+			const frame = rendered[previewIndex % rendered.length];
+			if (!document.hidden) {
+				ctx.clearRect(0, 0, canvas.width, canvas.height);
+				ctx.drawImage(frame.canvas, 0, 0);
+			}
+			previewIndex = (previewIndex + 1) % rendered.length;
+			previewTimer = setTimeout(showFrame, frame.delay);
+		};
+		showFrame();
+	}
+	$: draw(slot, state, canvas, context, active, pressed, showOk, showAlert, $settings?.rotation);
 
 	function clearAndRedraw() {
 		canvas?.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);

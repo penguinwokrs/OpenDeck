@@ -9,6 +9,7 @@ use image::{DynamicImage, Rgba, RgbaImage};
 use log::{trace, warn};
 use serde_json::{Map, Value};
 use streamdeck_strip_render::layout::{LayoutItem, PixmapSource};
+use streamdeck_strip_render::strip_renderer::StripRenderer;
 
 pub async fn generate_encoder_image(context: &crate::shared::Context, fallback: &[u8]) -> Result<DynamicImage, anyhow::Error> {
 	let mut locks = acquire_locks_mut().await;
@@ -49,9 +50,50 @@ pub async fn generate_encoder_image(context: &crate::shared::Context, fallback: 
 }
 
 fn get_encoder_image(encoder: &mut Encoder, instance: &ActionInstance) -> Result<DynamicImage, anyhow::Error> {
-	let Some(ref mut renderer) = encoder.layout_parsed else {
+	let Some(renderer) = prepare_encoder_renderer(encoder, instance)? else {
 		// Something's gone horribly wrong here; we should have a layout. Render a blank image.
 		return Ok(DynamicImage::new_rgb8(200, 100));
+	};
+	Ok(DynamicImage::ImageRgba8(renderer.get_image()))
+}
+
+pub struct EncoderSnapshot {
+	pub renderer: StripRenderer,
+	pub icon_source: String,
+}
+
+pub async fn snapshot_encoder_renderer(context: &crate::shared::Context) -> Result<Option<EncoderSnapshot>, anyhow::Error> {
+	let mut locks = acquire_locks_mut().await;
+	let Some(instance) = get_slot_mut(context, &mut locks).await? else { return Ok(None) };
+	let Some(mut encoder) = instance.action.encoder.take() else { return Ok(None) };
+
+	let result = prepare_encoder_renderer(&mut encoder, instance).map(|renderer| {
+		renderer.and_then(|renderer| {
+			let state = &instance.states[instance.current_state as usize];
+			let icon_source = match &state.image_override {
+				Some(image_override) => Some(image_override.clone()),
+				None => match renderer.layout().item("icon") {
+					Some(LayoutItem::Pixmap(icon)) => match &icon.value {
+						PixmapSource::File(path) if path == state.image.trim() || Path::new(state.image.trim()).canonicalize().is_ok_and(|image| image == Path::new(path)) => Some(state.image.clone()),
+						PixmapSource::Bytes(_) if state.image.trim().starts_with("data:") => Some(state.image.clone()),
+						_ => None,
+					},
+					_ => None,
+				},
+			};
+			icon_source.filter(|source| crate::events::frontend::images::may_be_gif(source)).map(|icon_source| EncoderSnapshot {
+				renderer: renderer.clone(),
+				icon_source,
+			})
+		})
+	});
+	instance.action.encoder = Some(encoder);
+	result
+}
+
+fn prepare_encoder_renderer<'a>(encoder: &'a mut Encoder, instance: &ActionInstance) -> Result<Option<&'a mut StripRenderer>, anyhow::Error> {
+	let Some(ref mut renderer) = encoder.layout_parsed else {
+		return Ok(None);
 	};
 
 	let path = config_dir().join("plugins").join(&instance.action.plugin);
@@ -124,5 +166,5 @@ fn get_encoder_image(encoder: &mut Encoder, instance: &ActionInstance) -> Result
 	renderer.set_icon_override(override_icon);
 	renderer.set_title_override(override_title);
 	renderer.set_feedback(Value::Object(feedback))?;
-	Ok(DynamicImage::ImageRgba8(renderer.get_image()))
+	Ok(Some(renderer))
 }
