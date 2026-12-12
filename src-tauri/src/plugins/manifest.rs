@@ -97,6 +97,9 @@ pub struct PluginManifest {
 
 	#[serde(default, alias = "BackgroundSources")]
 	pub background_sources: Vec<BackgroundSourceSpec>,
+
+	#[serde(default, alias = "SupportsBackgroundEvents")]
+	pub supports_background_events: bool,
 }
 
 pub fn read_manifest(base_path: &std::path::Path) -> Result<PluginManifest, anyhow::Error> {

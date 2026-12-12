@@ -36,12 +36,19 @@ struct DeviceBackgroundDidChangeEvent {
 }
 
 pub async fn device_background_did_change(device: &str, background_transparent: bool) -> Result<(), anyhow::Error> {
-	send_to_all_plugins(&DeviceBackgroundDidChangeEvent {
+	let targets: Vec<String> = crate::plugins::BACKGROUND_EVENT_PLUGINS.read().await.iter().cloned().collect();
+	if targets.is_empty() {
+		return Ok(());
+	}
+	let event = DeviceBackgroundDidChangeEvent {
 		event: "deviceBackgroundDidChange",
 		device: device.to_owned(),
 		backgroundTransparent: background_transparent,
-	})
-	.await
+	};
+	for plugin in targets {
+		let _ = send_to_plugin(&plugin, &event).await;
+	}
+	Ok(())
 }
 
 #[derive(Serialize)]

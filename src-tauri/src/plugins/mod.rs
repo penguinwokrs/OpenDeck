@@ -6,7 +6,7 @@ use crate::APP_HANDLE;
 use crate::built_info::TARGET;
 use crate::shared::{CATEGORIES, Category, config_dir, convert_icon, is_flatpak, log_dir};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::process::{Child, Command, Stdio};
 use std::sync::{LazyLock, mpsc};
 use std::{fs, path};
@@ -44,6 +44,7 @@ enum PluginInstance {
 
 pub static DEVICE_NAMESPACES: LazyLock<RwLock<HashMap<String, String>>> = LazyLock::new(|| RwLock::new(HashMap::new()));
 pub static BACKGROUND_SOURCES: LazyLock<RwLock<Vec<RegisteredBackgroundSource>>> = LazyLock::new(|| RwLock::new(Vec::new()));
+pub static BACKGROUND_EVENT_PLUGINS: LazyLock<RwLock<HashSet<String>>> = LazyLock::new(|| RwLock::new(HashSet::new()));
 static INSTANCES: LazyLock<Mutex<HashMap<String, PluginInstance>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub static PORT_BASE: LazyLock<u16> = LazyLock::new(|| {
@@ -162,6 +163,10 @@ pub async fn initialise_plugin(path: path::PathBuf, spawner_tx: mpsc::Sender<Spa
 
 	if let Some(namespace) = manifest.device_namespace {
 		DEVICE_NAMESPACES.write().await.insert(namespace, plugin_uuid.to_owned());
+	}
+
+	if manifest.supports_background_events {
+		BACKGROUND_EVENT_PLUGINS.write().await.insert(plugin_uuid.to_owned());
 	}
 
 	if !manifest.background_sources.is_empty() {
@@ -402,6 +407,7 @@ pub async fn deactivate_plugin(app: &AppHandle, uuid: &str) -> Result<(), anyhow
 
 	crate::application_watcher::stop_monitoring(uuid).await;
 	BACKGROUND_SOURCES.write().await.retain(|entry| entry.plugin != uuid);
+	BACKGROUND_EVENT_PLUGINS.write().await.remove(uuid);
 	crate::events::inbound::background_sources::cancel_for_plugin(uuid).await;
 
 	if let Some(instance) = INSTANCES.lock().await.remove(uuid) {

@@ -385,8 +385,9 @@ fn draw_title_text(canvas: &mut RgbaImage, state: &ActionState) {
 	}
 }
 
-/// Render an `ActionInstance` natively in Rust into a transparent RGBA foreground buffer.
-pub fn render_instance_foreground(instance: &ActionInstance, width: u32, height: u32, policy: &KeyBackgroundPolicy, rotation: u16, pressed: bool) -> RgbaImage {
+/// Render an `ActionInstance` natively in Rust into a transparent RGBA foreground buffer
+/// (without applying `KeyBackgroundPolicy` so callers like `deck_background` never double-apply keying).
+pub fn render_instance_foreground(instance: &ActionInstance, width: u32, height: u32, rotation: u16, pressed: bool) -> RgbaImage {
 	let w = width.max(1);
 	let h = height.max(1);
 	let mut canvas = RgbaImage::from_pixel(w, h, Rgba([0, 0, 0, 0]));
@@ -416,10 +417,7 @@ pub fn render_instance_foreground(instance: &ActionInstance, width: u32, height:
 	let primary = state.image_override.as_deref().unwrap_or(&state.image);
 
 	let decoded = decode_source_rgba(primary, w, h).or_else(|| decode_source_rgba(fallback, w, h));
-	if let Some(mut icon) = decoded {
-		if policy.black_keying > 0 {
-			apply_black_keying(&mut icon, policy.black_keying);
-		}
+	if let Some(icon) = decoded {
 		let img_scale = (f32::from(state.image_scale.max(10)) / 100.0).clamp(0.1, 2.0);
 		let dst_w = ((w as f32 * img_scale).round() as u32).max(1);
 		let dst_h = ((h as f32 * img_scale).round() as u32).max(1);
@@ -481,7 +479,10 @@ pub async fn render_profile_headless(device_id: &str, profile: &Profile, policy:
 		let mut out = Vec::with_capacity(slots.len());
 		for (controller, position, slot) in slots {
 			let (w, h) = resolve_slot_render_size(&descriptor, &controller, position);
-			let rgba = slot.as_ref().map(|inst| render_instance_foreground(inst, w, h, &policy_clone, rotation, false));
+			let rgba = slot.as_ref().map(|inst| {
+				let raw = render_instance_foreground(inst, w, h, rotation, false);
+				if bg_active { raw } else { apply_key_background_policy(&raw, &policy_clone) }
+			});
 			out.push((controller, position, rgba));
 		}
 		out
