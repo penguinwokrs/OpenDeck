@@ -127,6 +127,7 @@ async fn to_encoder_jpeg_data_uri(context: &crate::shared::Context, image: &str)
 
 pub async fn clear_screen(device: String) -> Result<(), anyhow::Error> {
 	crate::animations::stop_device(&device);
+	crate::deck_background::stop_device(&device);
 	if let Some(plugin) = DEVICE_NAMESPACES.read().await.get(&device[..2]) {
 		send_to_plugin(
 			plugin,

@@ -576,6 +576,70 @@ pub struct ActionInstance {
 	pub children: Option<Vec<ActionInstance>>,
 }
 
+fn default_bg_fps() -> u8 {
+	10
+}
+fn default_bg_fit() -> String {
+	"cover".to_owned()
+}
+fn default_bg_bezel_gap() -> f32 {
+	0.2
+}
+fn default_bg_include_encoders() -> bool {
+	true
+}
+fn default_bg_scale() -> f32 {
+	1.0
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileBackground {
+	#[serde(default)]
+	pub enabled: bool,
+	#[serde(default)]
+	pub source: String,
+	#[serde(default)]
+	pub media_type: String,
+	#[serde(default = "default_bg_fps")]
+	pub fps: u8,
+	#[serde(default = "default_bg_fit")]
+	pub fit: String,
+	#[serde(default = "default_bg_bezel_gap")]
+	pub bezel_gap_ratio: f32,
+	#[serde(default = "default_bg_include_encoders")]
+	pub include_encoders: bool,
+	#[serde(default = "default_bg_scale")]
+	pub scale: f32,
+	#[serde(default)]
+	pub offset_x: f32,
+	#[serde(default)]
+	pub offset_y: f32,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub start_sec: Option<f32>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub end_sec: Option<f32>,
+}
+
+impl Default for ProfileBackground {
+	fn default() -> Self {
+		Self {
+			enabled: false,
+			source: String::new(),
+			media_type: String::new(),
+			fps: default_bg_fps(),
+			fit: default_bg_fit(),
+			bezel_gap_ratio: default_bg_bezel_gap(),
+			include_encoders: default_bg_include_encoders(),
+			scale: default_bg_scale(),
+			offset_x: 0.0,
+			offset_y: 0.0,
+			start_sec: None,
+			end_sec: None,
+		}
+	}
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Profile {
 	pub id: String,
@@ -583,6 +647,8 @@ pub struct Profile {
 	pub sliders: Vec<Option<ActionInstance>>,
 	#[serde(default)]
 	pub infobars: Vec<Option<ActionInstance>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub background: Option<ProfileBackground>,
 
 	#[serde(skip)]
 	pub stale: bool,
@@ -709,5 +775,35 @@ mod layout_tests {
 		}"#;
 		let desc = DeviceDescriptor::from(serde_json::from_str::<DeviceRegistration>(zero_canvas).unwrap());
 		assert!(desc.layout.is_none());
+	}
+
+	#[test]
+	fn deserialises_profile_background_with_defaults_and_trim() {
+		let minimal = r#"{ "enabled": true, "source": "images/test.mp4", "mediaType": "video" }"#;
+		let bg: ProfileBackground = serde_json::from_str(minimal).unwrap();
+		assert_eq!(bg.fps, 10);
+		assert_eq!(bg.fit, "cover");
+		assert_eq!(bg.scale, 1.0);
+		assert_eq!(bg.offset_x, 0.0);
+		assert_eq!(bg.offset_y, 0.0);
+		assert_eq!(bg.start_sec, None);
+		assert_eq!(bg.end_sec, None);
+
+		let trimmed = r#"{
+			"enabled": true,
+			"source": "images/test.mp4",
+			"mediaType": "video",
+			"scale": 1.5,
+			"offsetX": -0.25,
+			"offsetY": 0.1,
+			"startSec": 12.5,
+			"endSec": 22.0
+		}"#;
+		let bg: ProfileBackground = serde_json::from_str(trimmed).unwrap();
+		assert_eq!(bg.scale, 1.5);
+		assert_eq!(bg.offset_x, -0.25);
+		assert_eq!(bg.offset_y, 0.1);
+		assert_eq!(bg.start_sec, Some(12.5));
+		assert_eq!(bg.end_sec, Some(22.0));
 	}
 }

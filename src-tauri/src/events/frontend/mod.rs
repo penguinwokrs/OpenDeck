@@ -1,3 +1,4 @@
+pub mod backgrounds;
 pub mod images;
 pub mod instances;
 pub mod plugins;
