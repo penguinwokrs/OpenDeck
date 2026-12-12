@@ -249,16 +249,18 @@ pub async fn update_state(app: &AppHandle, context: ActionContext, locks: &mut L
 			let instance_clone = contents.clone();
 			let slot_ctx_clone = slot_context.clone();
 			tokio::spawn(async move {
+				let bg_active = crate::deck_background::is_running(&slot_ctx_clone.device);
 				let (w, h) = crate::foreground_renderer::resolve_slot_render_size(&descriptor, &slot_ctx_clone.controller, slot_ctx_clone.position);
 				let rgba = tokio::task::spawn_blocking(move || {
-					instance_clone
-						.as_ref()
-						.map(|inst| crate::foreground_renderer::render_instance_foreground(inst, w, h, &policy, rotation, false))
+					instance_clone.as_ref().map(|inst| {
+						let raw = crate::foreground_renderer::render_instance_foreground(inst, w, h, rotation, false);
+						if bg_active { raw } else { crate::foreground_renderer::apply_key_background_policy(&raw, &policy) }
+					})
 				})
 				.await
 				.ok()
 				.flatten();
-				if crate::deck_background::is_running(&slot_ctx_clone.device) {
+				if bg_active {
 					crate::deck_background::set_slot_foreground(&slot_ctx_clone, rgba);
 				} else {
 					let device_id = slot_ctx_clone.device.clone();

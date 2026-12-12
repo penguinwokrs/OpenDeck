@@ -94,12 +94,16 @@ pub async fn set_selected_profile(device: String, id: String) -> Result<(), Erro
 	locks.device_stores.set_selected_profile(&device, id)?;
 	drop(locks);
 
-	// Headless-capable Rust foreground rendering: populate slots immediately even when WebView is hidden in tray.
-	let policy = crate::foreground_renderer::KeyBackgroundPolicy::from_profile_background(effective_bg.as_ref());
-	let render_device = device.clone();
-	tokio::spawn(async move {
-		crate::foreground_renderer::render_profile_headless(&render_device, &new_profile_clone, &policy).await;
-	});
+	// Headless-capable Rust foreground rendering: only run when main WebView is hidden in tray so
+	// visible WebView rendering and native rendering never race or flicker.
+	let is_visible = crate::APP_HANDLE.get().and_then(|app| app.get_webview_window("main")).and_then(|w| w.is_visible().ok()).unwrap_or(true);
+	if !is_visible {
+		let policy = crate::foreground_renderer::KeyBackgroundPolicy::from_profile_background(effective_bg.as_ref());
+		let render_device = device.clone();
+		tokio::spawn(async move {
+			crate::foreground_renderer::render_profile_headless(&render_device, &new_profile_clone, &policy).await;
+		});
+	}
 
 	Ok(())
 }

@@ -482,6 +482,296 @@ pub fn remove_device(device: &str) {
 	}
 }
 
+struct PlaybackHandles {
+	device: String,
+	rects: Arc<Vec<SlotRect>>,
+	profile: Arc<RwLock<String>>,
+	policy: Arc<RwLock<KeyBackgroundPolicy>>,
+	policy_version: Arc<AtomicU64>,
+	foregrounds: Arc<RwLock<HashMap<SlotId, RgbaImage>>>,
+	fg_version: Arc<AtomicU64>,
+	redraw_notify: Arc<Notify>,
+	wake_notify: Arc<Notify>,
+	dirty_reset: Arc<AtomicBool>,
+	frame_delay: Duration,
+}
+
+async fn wait_for_next_tick(is_static: bool, next: &mut Instant, frame_delay: Duration, redraw_notify: &Notify, wake_notify: &Notify) {
+	if is_static {
+		tokio::select! {
+			_ = redraw_notify.notified() => {}
+			_ = wake_notify.notified() => {}
+			_ = tokio::time::sleep(Duration::from_secs(1)) => {}
+		}
+		return;
+	}
+	*next += frame_delay;
+	let now = Instant::now();
+	if *next < now {
+		*next = now;
+	}
+	tokio::select! {
+		_ = tokio::time::sleep_until(*next) => {}
+		_ = redraw_notify.notified() => {}
+		_ = wake_notify.notified() => {}
+	}
+}
+
+async fn run_hw_background_loop(handles: PlaybackHandles, data_urls: Vec<String>, hw_canvas: (u32, u32), hw_mask_rects: Vec<(u32, u32, u32, u32)>, hw_bg_rotation: u16, clamped_fps: u8) {
+	let (canvas_w, canvas_h) = hw_canvas;
+	let Ok(preencoded_bg_jpegs) = tokio::task::spawn_blocking(move || {
+		data_urls
+			.into_iter()
+			.take(450)
+			.filter_map(|url| {
+				let bg_frame = decode_data_url_rgba(&url).ok()?;
+				let prepared = prepare_hardware_bg_frame(&bg_frame, canvas_w, canvas_h, &hw_mask_rects);
+				crate::events::outbound::devices::encode_rgba_to_jpeg(&prepared, hw_bg_rotation).ok()
+			})
+			.collect::<Vec<_>>()
+	})
+	.await
+	else {
+		return;
+	};
+	if preencoded_bg_jpegs.is_empty() {
+		return;
+	}
+	log::info!(
+		"Using hardware 2-layer background mode on {} ({canvas_w}x{canvas_h}, {} pre-encoded frames @ {clamped_fps} fps)",
+		handles.device,
+		preencoded_bg_jpegs.len()
+	);
+
+	let mut next = Instant::now();
+	let mut index = 0usize;
+	let is_static = preencoded_bg_jpegs.len() == 1;
+	let mut last_sent_fg_hashes: Vec<Option<Option<u64>>> = vec![None; handles.rects.len()];
+	let mut last_bg_index: Option<usize> = None;
+	let mut cached_fg_ver = u64::MAX;
+	let mut cached_policy_ver = u64::MAX;
+
+	loop {
+		if !DEVICES.contains_key(&handles.device) {
+			return;
+		}
+		if is_device_sleeping(&handles.device) {
+			last_sent_fg_hashes.fill(None);
+			last_bg_index = None;
+			tokio::select! {
+				_ = handles.wake_notify.notified() => {}
+				_ = tokio::time::sleep(Duration::from_millis(500)) => {}
+			}
+			next = Instant::now();
+			continue;
+		}
+
+		let reset_triggered = handles.dirty_reset.swap(false, Ordering::Relaxed);
+		if reset_triggered {
+			last_sent_fg_hashes.fill(None);
+			last_bg_index = None;
+		}
+
+		let cur_fg_ver = handles.fg_version.load(Ordering::Relaxed);
+		let cur_policy_ver = handles.policy_version.load(Ordering::Relaxed);
+		if cur_fg_ver != cached_fg_ver || cur_policy_ver != cached_policy_ver || reset_triggered {
+			let active_profile = handles.profile.read().unwrap_or_else(|e| e.into_inner()).clone();
+			let active_policy = handles.policy.read().unwrap_or_else(|e| e.into_inner()).clone();
+			let fg_snapshot = handles.foregrounds.read().unwrap_or_else(|e| e.into_inner()).clone();
+			let rects_for_fg = handles.rects.clone();
+			let prev_fg_hashes = last_sent_fg_hashes.clone();
+			let device_clone = handles.device.clone();
+
+			if let Ok((fg_updates, next_fg_hashes)) = tokio::task::spawn_blocking(move || {
+				let mut updates = Vec::new();
+				let mut updated_hashes = prev_fg_hashes;
+				for (slot_idx, rect) in rects_for_fg.iter().enumerate() {
+					let slot_key = (rect.controller.clone(), rect.position);
+					let styled_opt = fg_snapshot.get(&slot_key).map(|fg| {
+						let styled = apply_key_background_policy(fg, &active_policy);
+						if styled.width() == rect.pixel_width && styled.height() == rect.pixel_height {
+							styled
+						} else {
+							image::imageops::resize(&styled, rect.pixel_width, rect.pixel_height, FilterType::Triangle)
+						}
+					});
+					let next_hash = styled_opt.as_ref().map(hash_rgba);
+					if updated_hashes[slot_idx] == Some(next_hash) {
+						continue;
+					}
+					updated_hashes[slot_idx] = Some(next_hash);
+					updates.push(crate::events::outbound::devices::RawSlotUpdate {
+						context: Context {
+							device: device_clone.clone(),
+							profile: active_profile.clone(),
+							controller: rect.controller.clone(),
+							position: rect.position,
+						},
+						rgba: styled_opt,
+					});
+				}
+				(updates, updated_hashes)
+			})
+			.await
+			{
+				last_sent_fg_hashes = next_fg_hashes;
+				cached_fg_ver = cur_fg_ver;
+				cached_policy_ver = cur_policy_ver;
+				if !fg_updates.is_empty()
+					&& let Err(error) = crate::events::outbound::devices::write_foreground_png_batch(&handles.device, fg_updates).await
+				{
+					log::warn!("Failed to write hardware foreground PNG batch: {error}");
+					return;
+				}
+			}
+		}
+
+		let frame_idx = index % preencoded_bg_jpegs.len();
+		if last_bg_index != Some(frame_idx) {
+			if let Err(error) = crate::events::outbound::devices::write_hardware_background_frame(&handles.device, preencoded_bg_jpegs[frame_idx].clone()).await {
+				log::warn!("Failed to write hardware background frame: {error}");
+				return;
+			}
+			last_bg_index = Some(frame_idx);
+		}
+
+		if !is_static {
+			index = (index + 1) % preencoded_bg_jpegs.len();
+		}
+		wait_for_next_tick(is_static, &mut next, handles.frame_delay, &handles.redraw_notify, &handles.wake_notify).await;
+	}
+}
+
+async fn run_sw_background_loop(handles: PlaybackHandles, data_urls: Vec<String>) {
+	let rects_for_slice = handles.rects.clone();
+	let Ok(presliced_frames) = tokio::task::spawn_blocking(move || {
+		data_urls
+			.into_iter()
+			.take(180)
+			.filter_map(|url| {
+				let bg_frame = decode_data_url_rgba(&url).ok()?;
+				Some(rects_for_slice.iter().map(|rect| slice_slot_rgba(&bg_frame, rect)).collect::<Vec<_>>())
+			})
+			.collect::<Vec<_>>()
+	})
+	.await
+	else {
+		return;
+	};
+	if presliced_frames.is_empty() {
+		return;
+	}
+	let presliced_frames = Arc::new(presliced_frames);
+
+	let mut next = Instant::now();
+	let mut index = 0usize;
+	let is_static = presliced_frames.len() == 1;
+	let mut last_sent_hashes: Vec<Option<u64>> = vec![None; handles.rects.len()];
+	let mut cached_fg_ver = u64::MAX;
+	let mut cached_policy_ver = u64::MAX;
+	let mut styled_slots: Arc<Vec<Option<RgbaImage>>> = Arc::new(vec![None; handles.rects.len()]);
+
+	loop {
+		if !DEVICES.contains_key(&handles.device) {
+			return;
+		}
+		if is_device_sleeping(&handles.device) {
+			last_sent_hashes.fill(None);
+			tokio::select! {
+				_ = handles.wake_notify.notified() => {}
+				_ = tokio::time::sleep(Duration::from_millis(500)) => {}
+			}
+			next = Instant::now();
+			continue;
+		}
+
+		if handles.dirty_reset.swap(false, Ordering::Relaxed) {
+			last_sent_hashes.fill(None);
+		}
+
+		let cur_fg_ver = handles.fg_version.load(Ordering::Relaxed);
+		let cur_policy_ver = handles.policy_version.load(Ordering::Relaxed);
+		if cur_fg_ver != cached_fg_ver || cur_policy_ver != cached_policy_ver {
+			let active_policy = handles.policy.read().unwrap_or_else(|e| e.into_inner()).clone();
+			let fg_snapshot = handles.foregrounds.read().unwrap_or_else(|e| e.into_inner()).clone();
+			let rects_for_fg = handles.rects.clone();
+			if let Ok(rebuilt) = tokio::task::spawn_blocking(move || {
+				rects_for_fg
+					.iter()
+					.map(|rect| {
+						let slot_key = (rect.controller.clone(), rect.position);
+						fg_snapshot.get(&slot_key).map(|fg| {
+							let styled = apply_key_background_policy(fg, &active_policy);
+							if styled.width() == rect.pixel_width && styled.height() == rect.pixel_height {
+								styled
+							} else {
+								image::imageops::resize(&styled, rect.pixel_width, rect.pixel_height, FilterType::Triangle)
+							}
+						})
+					})
+					.collect::<Vec<_>>()
+			})
+			.await
+			{
+				styled_slots = Arc::new(rebuilt);
+				cached_fg_ver = cur_fg_ver;
+				cached_policy_ver = cur_policy_ver;
+			}
+		}
+
+		let active_profile = handles.profile.read().unwrap_or_else(|e| e.into_inner()).clone();
+		let frame_idx = index % presliced_frames.len();
+		let frames_ref = presliced_frames.clone();
+		let styled_ref = styled_slots.clone();
+		let rects_ref = handles.rects.clone();
+		let prev_hashes = last_sent_hashes.clone();
+		let device_clone = handles.device.clone();
+
+		let Ok((dirty_slots, next_hashes)) = tokio::task::spawn_blocking(move || {
+			let frame_tiles = &frames_ref[frame_idx];
+			let mut dirty = Vec::with_capacity(rects_ref.len());
+			let mut updated_hashes = prev_hashes;
+			for (slot_idx, rect) in rects_ref.iter().enumerate() {
+				let base_tile = &frame_tiles[slot_idx];
+				let styled_fg = styled_ref[slot_idx].as_ref();
+				let composed = composite_presliced_tile(base_tile, styled_fg);
+				let hash = hash_rgba(&composed);
+				if updated_hashes[slot_idx] == Some(hash) {
+					continue;
+				}
+				updated_hashes[slot_idx] = Some(hash);
+				dirty.push(crate::events::outbound::devices::RawSlotUpdate {
+					context: Context {
+						device: device_clone.clone(),
+						profile: active_profile.clone(),
+						controller: rect.controller.clone(),
+						position: rect.position,
+					},
+					rgba: Some(composed),
+				});
+			}
+			(dirty, updated_hashes)
+		})
+		.await
+		else {
+			return;
+		};
+		last_sent_hashes = next_hashes;
+
+		if !dirty_slots.is_empty()
+			&& let Err(error) = crate::events::outbound::devices::write_image_batch_raw(&handles.device, dirty_slots).await
+		{
+			log::warn!("Failed to write deck background frame batch: {error}");
+			return;
+		}
+
+		if !is_static {
+			index = (index + 1) % presliced_frames.len();
+		}
+		wait_for_next_tick(is_static, &mut next, handles.frame_delay, &handles.redraw_notify, &handles.wake_notify).await;
+	}
+}
+
 /// Start (or replace) full-deck background playback directly from encoded data URLs,
 /// decoding one frame at a time to avoid peak RGBA memory spikes for longer loops (e.g. 360 frames @ 30fps).
 pub fn start_from_data_urls(
@@ -566,295 +856,24 @@ pub fn start_from_data_urls(
 	};
 	let hw_bg_rotation = caps.key_rotation.unwrap_or(0);
 
-	let device_for_task = device_id.clone();
+	let handles = PlaybackHandles {
+		device: device_id.clone(),
+		rects: Arc::new(rects),
+		profile: profile_handle,
+		policy: policy_handle,
+		policy_version,
+		foregrounds,
+		fg_version,
+		redraw_notify,
+		wake_notify,
+		dirty_reset,
+		frame_delay,
+	};
 	let task = tokio::spawn(async move {
-		let rects = Arc::new(rects);
-
 		if use_hw_bg_layer {
-			let (canvas_w, canvas_h) = hw_canvas;
-			let Ok(preencoded_bg_jpegs) = tokio::task::spawn_blocking(move || {
-				data_urls
-					.into_iter()
-					.take(450)
-					.filter_map(|url| {
-						let bg_frame = decode_data_url_rgba(&url).ok()?;
-						let prepared = prepare_hardware_bg_frame(&bg_frame, canvas_w, canvas_h, &hw_mask_rects);
-						crate::events::outbound::devices::encode_rgba_to_jpeg(&prepared, hw_bg_rotation).ok()
-					})
-					.collect::<Vec<_>>()
-			})
-			.await
-			else {
-				return;
-			};
-			if preencoded_bg_jpegs.is_empty() {
-				return;
-			}
-			log::info!(
-				"Using hardware 2-layer background mode on {device_for_task} ({canvas_w}x{canvas_h}, {} pre-encoded frames @ {clamped_fps} fps)",
-				preencoded_bg_jpegs.len()
-			);
-
-			let mut next = Instant::now();
-			let mut index = 0usize;
-			let is_static = preencoded_bg_jpegs.len() == 1;
-			let mut last_sent_fg_hashes: Vec<Option<Option<u64>>> = vec![None; rects.len()];
-			let mut last_bg_index: Option<usize> = None;
-			let mut cached_fg_ver = u64::MAX;
-			let mut cached_policy_ver = u64::MAX;
-
-			loop {
-				if !DEVICES.contains_key(&device_for_task) {
-					return;
-				}
-
-				if is_device_sleeping(&device_for_task) {
-					last_sent_fg_hashes.fill(None);
-					last_bg_index = None;
-					tokio::select! {
-						_ = wake_notify.notified() => {}
-						_ = tokio::time::sleep(Duration::from_millis(500)) => {}
-					}
-					next = Instant::now();
-					continue;
-				}
-
-				let reset_triggered = dirty_reset.swap(false, Ordering::Relaxed);
-				if reset_triggered {
-					last_sent_fg_hashes.fill(None);
-					last_bg_index = None;
-				}
-
-				let cur_fg_ver = fg_version.load(Ordering::Relaxed);
-				let cur_policy_ver = policy_version.load(Ordering::Relaxed);
-				if cur_fg_ver != cached_fg_ver || cur_policy_ver != cached_policy_ver || reset_triggered {
-					let active_profile = profile_handle.read().unwrap_or_else(|e| e.into_inner()).clone();
-					let active_policy = policy_handle.read().unwrap_or_else(|e| e.into_inner()).clone();
-					let fg_snapshot = foregrounds.read().unwrap_or_else(|e| e.into_inner()).clone();
-					let rects_for_fg = rects.clone();
-					let prev_fg_hashes = last_sent_fg_hashes.clone();
-					let device_clone = device_for_task.clone();
-
-					if let Ok((fg_updates, next_fg_hashes)) = tokio::task::spawn_blocking(move || {
-						let mut updates = Vec::new();
-						let mut updated_hashes = prev_fg_hashes;
-						for (slot_idx, rect) in rects_for_fg.iter().enumerate() {
-							let slot_key = (rect.controller.clone(), rect.position);
-							let styled_opt = fg_snapshot.get(&slot_key).map(|fg| {
-								let styled = apply_key_background_policy(fg, &active_policy);
-								if styled.width() == rect.pixel_width && styled.height() == rect.pixel_height {
-									styled
-								} else {
-									image::imageops::resize(&styled, rect.pixel_width, rect.pixel_height, FilterType::Triangle)
-								}
-							});
-							let next_hash = styled_opt.as_ref().map(hash_rgba);
-							if updated_hashes[slot_idx] == Some(next_hash) {
-								continue;
-							}
-							updated_hashes[slot_idx] = Some(next_hash);
-							updates.push(crate::events::outbound::devices::RawSlotUpdate {
-								context: Context {
-									device: device_clone.clone(),
-									profile: active_profile.clone(),
-									controller: rect.controller.clone(),
-									position: rect.position,
-								},
-								rgba: styled_opt,
-							});
-						}
-						(updates, updated_hashes)
-					})
-					.await
-					{
-						last_sent_fg_hashes = next_fg_hashes;
-						cached_fg_ver = cur_fg_ver;
-						cached_policy_ver = cur_policy_ver;
-						if !fg_updates.is_empty()
-							&& let Err(error) = crate::events::outbound::devices::write_foreground_png_batch(&device_for_task, fg_updates).await
-						{
-							log::warn!("Failed to write hardware foreground PNG batch: {error}");
-							return;
-						}
-					}
-				}
-
-				let frame_idx = index % preencoded_bg_jpegs.len();
-				if last_bg_index != Some(frame_idx) {
-					if let Err(error) = crate::events::outbound::devices::write_hardware_background_frame(&device_for_task, preencoded_bg_jpegs[frame_idx].clone()).await {
-						log::warn!("Failed to write hardware background frame: {error}");
-						return;
-					}
-					last_bg_index = Some(frame_idx);
-				}
-
-				if is_static {
-					tokio::select! {
-						_ = redraw_notify.notified() => {}
-						_ = wake_notify.notified() => {}
-						_ = tokio::time::sleep(Duration::from_secs(1)) => {}
-					}
-					continue;
-				}
-
-				index = (index + 1) % preencoded_bg_jpegs.len();
-				next += frame_delay;
-				let now = Instant::now();
-				if next < now {
-					next = now;
-				}
-				tokio::select! {
-					_ = tokio::time::sleep_until(next) => {}
-					_ = redraw_notify.notified() => {}
-					_ = wake_notify.notified() => {}
-				}
-			}
-		}
-
-		let rects_for_slice = rects.clone();
-		let Ok(presliced_frames) = tokio::task::spawn_blocking(move || {
-			data_urls
-				.into_iter()
-				.take(180)
-				.filter_map(|url| {
-					let bg_frame = decode_data_url_rgba(&url).ok()?;
-					Some(rects_for_slice.iter().map(|rect| slice_slot_rgba(&bg_frame, rect)).collect::<Vec<_>>())
-				})
-				.collect::<Vec<_>>()
-		})
-		.await
-		else {
-			return;
-		};
-		if presliced_frames.is_empty() {
-			return;
-		}
-		let presliced_frames = Arc::new(presliced_frames);
-
-		let mut next = Instant::now();
-		let mut index = 0usize;
-		let is_static = presliced_frames.len() == 1;
-		let mut last_sent_hashes: Vec<Option<u64>> = vec![None; rects.len()];
-		let mut cached_fg_ver = u64::MAX;
-		let mut cached_policy_ver = u64::MAX;
-		let mut styled_slots: Arc<Vec<Option<RgbaImage>>> = Arc::new(vec![None; rects.len()]);
-
-		loop {
-			if !DEVICES.contains_key(&device_for_task) {
-				return;
-			}
-
-			if is_device_sleeping(&device_for_task) {
-				last_sent_hashes.fill(None);
-				tokio::select! {
-					_ = wake_notify.notified() => {}
-					_ = tokio::time::sleep(Duration::from_millis(500)) => {}
-				}
-				next = Instant::now();
-				continue;
-			}
-
-			if dirty_reset.swap(false, Ordering::Relaxed) {
-				last_sent_hashes.fill(None);
-			}
-
-			let cur_fg_ver = fg_version.load(Ordering::Relaxed);
-			let cur_policy_ver = policy_version.load(Ordering::Relaxed);
-			if cur_fg_ver != cached_fg_ver || cur_policy_ver != cached_policy_ver {
-				let active_policy = policy_handle.read().unwrap_or_else(|e| e.into_inner()).clone();
-				let fg_snapshot = foregrounds.read().unwrap_or_else(|e| e.into_inner()).clone();
-				let rects_for_fg = rects.clone();
-				if let Ok(rebuilt) = tokio::task::spawn_blocking(move || {
-					rects_for_fg
-						.iter()
-						.map(|rect| {
-							let slot_key = (rect.controller.clone(), rect.position);
-							fg_snapshot.get(&slot_key).map(|fg| {
-								let styled = apply_key_background_policy(fg, &active_policy);
-								if styled.width() == rect.pixel_width && styled.height() == rect.pixel_height {
-									styled
-								} else {
-									image::imageops::resize(&styled, rect.pixel_width, rect.pixel_height, FilterType::Triangle)
-								}
-							})
-						})
-						.collect::<Vec<_>>()
-				})
-				.await
-				{
-					styled_slots = Arc::new(rebuilt);
-					cached_fg_ver = cur_fg_ver;
-					cached_policy_ver = cur_policy_ver;
-				}
-			}
-
-			let active_profile = profile_handle.read().unwrap_or_else(|e| e.into_inner()).clone();
-			let frame_idx = index % presliced_frames.len();
-			let frames_ref = presliced_frames.clone();
-			let styled_ref = styled_slots.clone();
-			let rects_ref = rects.clone();
-			let prev_hashes = last_sent_hashes.clone();
-			let device_clone = device_for_task.clone();
-
-			let Ok((dirty_slots, next_hashes)) = tokio::task::spawn_blocking(move || {
-				let frame_tiles = &frames_ref[frame_idx];
-				let mut dirty = Vec::with_capacity(rects_ref.len());
-				let mut updated_hashes = prev_hashes;
-				for (slot_idx, rect) in rects_ref.iter().enumerate() {
-					let base_tile = &frame_tiles[slot_idx];
-					let styled_fg = styled_ref[slot_idx].as_ref();
-					let composed = composite_presliced_tile(base_tile, styled_fg);
-					let hash = hash_rgba(&composed);
-					if updated_hashes[slot_idx] == Some(hash) {
-						continue;
-					}
-					updated_hashes[slot_idx] = Some(hash);
-					dirty.push(crate::events::outbound::devices::RawSlotUpdate {
-						context: Context {
-							device: device_clone.clone(),
-							profile: active_profile.clone(),
-							controller: rect.controller.clone(),
-							position: rect.position,
-						},
-						rgba: Some(composed),
-					});
-				}
-				(dirty, updated_hashes)
-			})
-			.await
-			else {
-				return;
-			};
-			last_sent_hashes = next_hashes;
-
-			if !dirty_slots.is_empty()
-				&& let Err(error) = crate::events::outbound::devices::write_image_batch_raw(&device_for_task, dirty_slots).await
-			{
-				log::warn!("Failed to write deck background frame batch: {error}");
-				return;
-			}
-
-			if is_static {
-				// Static wallpaper: redraw immediately when foreground/policy changes or device wakes.
-				tokio::select! {
-					_ = redraw_notify.notified() => {}
-					_ = wake_notify.notified() => {}
-					_ = tokio::time::sleep(Duration::from_secs(1)) => {}
-				}
-				continue;
-			}
-
-			index = (index + 1) % presliced_frames.len();
-			next += frame_delay;
-			let now = Instant::now();
-			if next < now {
-				next = now;
-			}
-			tokio::select! {
-				_ = tokio::time::sleep_until(next) => {}
-				_ = redraw_notify.notified() => {}
-				_ = wake_notify.notified() => {}
-			}
+			run_hw_background_loop(handles, data_urls, hw_canvas, hw_mask_rects, hw_bg_rotation, clamped_fps).await;
+		} else {
+			run_sw_background_loop(handles, data_urls).await;
 		}
 	});
 
@@ -1089,5 +1108,14 @@ mod tests {
 		assert_eq!(hash_rgba(&img1), hash_rgba(&img2));
 		img2.put_pixel(7, 7, Rgba([11, 20, 30, 255]));
 		assert_ne!(hash_rgba(&img1), hash_rgba(&img2));
+	}
+
+	#[test]
+	fn prepare_hardware_bg_frame_resizes_and_masks_touchstrip() {
+		let src = RgbaImage::from_pixel(40, 24, Rgba([200, 100, 50, 255]));
+		let out = prepare_hardware_bg_frame(&src, 80, 48, &[(0, 32, 80, 16)]);
+		assert_eq!(out.dimensions(), (80, 48));
+		assert_eq!(*out.get_pixel(10, 10), Rgba([200, 100, 50, 255]));
+		assert_eq!(*out.get_pixel(10, 40), Rgba([0, 0, 0, 255]));
 	}
 }
