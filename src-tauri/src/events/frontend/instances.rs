@@ -234,14 +234,41 @@ struct UpdateStateEvent {
 }
 
 pub async fn update_state(app: &AppHandle, context: ActionContext, locks: &mut LocksMut<'_>) -> Result<(), anyhow::Error> {
+	let contents = get_instance_mut(&context, locks).await?.cloned();
 	let window = app.get_webview_window("main").unwrap();
-	window.emit(
-		"update_state",
-		UpdateStateEvent {
-			contents: get_instance_mut(&context, locks).await?.cloned(),
-			context,
-		},
-	)?;
+	let is_visible = window.is_visible().unwrap_or(true);
+	let slot_context: Context = (&context).into();
+
+	if !is_visible && context.index == 0 && locks.device_stores.get_selected_profile(&context.device).ok().as_deref() == Some(context.profile.as_str()) {
+		if let Some(descriptor) = crate::shared::DEVICES.get(&context.device).map(|d| d.clone()) {
+			let device_bg = locks.device_stores.get_device_background(&context.device).ok().flatten();
+			let profile_bg = locks.profile_stores.get_profile_store(&descriptor, &context.profile).ok().and_then(|s| s.value.background.clone());
+			let effective_bg = crate::events::frontend::backgrounds::resolve_effective_background(profile_bg.as_ref(), device_bg.as_ref());
+			let policy = crate::foreground_renderer::KeyBackgroundPolicy::from_profile_background(effective_bg);
+			let rotation = crate::store::get_settings().value.rotation;
+			let instance_clone = contents.clone();
+			let slot_ctx_clone = slot_context.clone();
+			tokio::spawn(async move {
+				let (w, h) = crate::foreground_renderer::resolve_slot_render_size(&descriptor, &slot_ctx_clone.controller, slot_ctx_clone.position);
+				let rgba = tokio::task::spawn_blocking(move || {
+					instance_clone
+						.as_ref()
+						.map(|inst| crate::foreground_renderer::render_instance_foreground(inst, w, h, &policy, rotation, false))
+				})
+				.await
+				.ok()
+				.flatten();
+				if crate::deck_background::is_running(&slot_ctx_clone.device) {
+					crate::deck_background::set_slot_foreground(&slot_ctx_clone, rgba);
+				} else {
+					let device_id = slot_ctx_clone.device.clone();
+					let _ = crate::events::outbound::devices::write_image_batch_raw(&device_id, vec![crate::events::outbound::devices::RawSlotUpdate { context: slot_ctx_clone, rgba }]).await;
+				}
+			});
+		}
+	}
+
+	window.emit("update_state", UpdateStateEvent { contents, context })?;
 	Ok(())
 }
 

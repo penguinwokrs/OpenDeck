@@ -26,6 +26,8 @@ struct GenericInstancePayload {
 	controller: String,
 	state: u16,
 	isInMultiAction: bool,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	backgroundTransparent: Option<bool>,
 }
 
 fn coordinates_for_position(position: u8, columns: u8) -> Coordinates {
@@ -58,8 +60,27 @@ impl GenericInstancePayload {
 			controller: instance.context.controller.clone(),
 			state: instance.current_state,
 			isInMultiAction: instance.context.index != 0,
+			backgroundTransparent: crate::deck_background::is_background_transparent(&instance.context.device).then_some(true),
 		}
 	}
+}
+
+async fn send_binary_to_plugin(plugin: &str, data: Vec<u8>) -> Result<(), anyhow::Error> {
+	let message = tokio_tungstenite::tungstenite::Message::Binary(data.into());
+	let mut sockets = super::PLUGIN_SOCKETS.lock().await;
+
+	if let Some(socket) = sockets.get_mut(plugin) {
+		socket.send(message).await?;
+	} else {
+		let mut queues = super::PLUGIN_QUEUES.write().await;
+		if queues.contains_key(plugin) {
+			queues.get_mut(plugin).unwrap().push(message);
+		} else {
+			queues.insert(plugin.to_owned(), vec![message]);
+		}
+	}
+
+	Ok(())
 }
 
 async fn send_to_plugin(plugin: &str, data: &impl Serialize) -> Result<(), anyhow::Error> {
