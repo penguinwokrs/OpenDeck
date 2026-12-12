@@ -52,6 +52,9 @@ static SESSIONS: LazyLock<Mutex<HashMap<String, DeviceSession>>> = LazyLock::new
 
 /// Returns `true` when `device` has at least one visual display slot capable of showing a background.
 pub fn device_supports_background(device: &DeviceDescriptor) -> bool {
+	if device.capabilities.as_ref().and_then(|caps| caps.has_display) == Some(false) {
+		return false;
+	}
 	if DISPLAYLESS_DEVICE_TYPES.contains(&device.r#type) {
 		return false;
 	}
@@ -390,11 +393,9 @@ pub fn start(device_id: String, profile: String, frames: Vec<RgbaImage>, fps: u8
 					}
 				}
 
-				for (context, image) in rendered_slots {
-					if let Err(error) = crate::events::outbound::devices::write_image(context, image).await {
-						log::warn!("Failed to write deck background frame: {error}");
-						return;
-					}
+				if let Err(error) = crate::events::outbound::devices::write_image_batch(&device_for_task, rendered_slots).await {
+					log::warn!("Failed to write deck background frame batch: {error}");
+					return;
 				}
 			}
 
@@ -494,6 +495,7 @@ mod tests {
 					},
 				],
 			}),
+			capabilities: None,
 		};
 
 		let with_encoders = resolve_slot_rects(&descriptor, 0.2, true);
@@ -522,6 +524,7 @@ mod tests {
 			},
 			layout_version: None,
 			layout: None,
+			capabilities: None,
 		};
 		let rects = resolve_slot_rects(&descriptor, 0.2, true);
 		assert_eq!(rects.len(), 14);
@@ -572,9 +575,34 @@ mod tests {
 			},
 			layout_version: None,
 			layout: None,
+			capabilities: Some(crate::shared::DeviceCapabilities {
+				batch_images: false,
+				has_display: Some(false),
+			}),
 		};
 		assert!(!device_supports_background(&pedal));
 		assert!(resolve_slot_rects(&pedal, 0.2, true).is_empty());
+
+		let headless_pad = DeviceDescriptor {
+			device: DeviceInfo {
+				id: "mp-1".into(),
+				plugin: "test".into(),
+				name: "Headless Macro Pad".into(),
+				rows: 2,
+				columns: 3,
+				encoders: 0,
+				touchpoints: 0,
+				infobars: 0,
+				r#type: 0,
+			},
+			layout_version: None,
+			layout: None,
+			capabilities: Some(crate::shared::DeviceCapabilities {
+				batch_images: false,
+				has_display: Some(false),
+			}),
+		};
+		assert!(!device_supports_background(&headless_pad));
 
 		let neo = DeviceDescriptor {
 			device: DeviceInfo {
@@ -590,6 +618,7 @@ mod tests {
 			},
 			layout_version: None,
 			layout: None,
+			capabilities: None,
 		};
 		let neo_rects = resolve_slot_rects(&neo, 0.2, true);
 		assert_eq!(neo_rects.len(), 9);
@@ -609,6 +638,7 @@ mod tests {
 			},
 			layout_version: None,
 			layout: None,
+			capabilities: None,
 		};
 		let plus_xl_rects = resolve_slot_rects(&plus_xl, 0.2, true);
 		assert!(plus_xl_rects.iter().any(|r| r.controller == "Keypad" && r.pixel_width == 192 && r.pixel_height == 192));
