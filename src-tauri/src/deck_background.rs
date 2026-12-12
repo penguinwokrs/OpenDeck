@@ -14,7 +14,7 @@ use crate::foreground_renderer::{KeyBackgroundPolicy, apply_key_background_polic
 use crate::shared::{Context, DEVICES, DeviceDescriptor, DeviceLayoutControl};
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::Duration;
 
@@ -45,7 +45,9 @@ struct DeviceSession {
 	generation: u64,
 	profile: Arc<RwLock<String>>,
 	policy: Arc<RwLock<KeyBackgroundPolicy>>,
+	policy_version: Arc<AtomicU64>,
 	foregrounds: Arc<RwLock<HashMap<SlotId, RgbaImage>>>,
+	fg_version: Arc<AtomicU64>,
 	redraw_notify: Arc<Notify>,
 	wake_notify: Arc<Notify>,
 	dirty_reset: Arc<AtomicBool>,
@@ -58,7 +60,9 @@ impl DeviceSession {
 			generation: 0,
 			profile: Arc::new(RwLock::new(profile)),
 			policy: Arc::new(RwLock::new(KeyBackgroundPolicy::default())),
+			policy_version: Arc::new(AtomicU64::new(0)),
 			foregrounds: Arc::new(RwLock::new(HashMap::new())),
+			fg_version: Arc::new(AtomicU64::new(0)),
 			redraw_notify: Arc::new(Notify::new()),
 			wake_notify: Arc::new(Notify::new()),
 			dirty_reset: Arc::new(AtomicBool::new(true)),
@@ -245,8 +249,8 @@ pub fn resolve_slot_rects(device: &DeviceDescriptor, bezel_gap_ratio: f32, inclu
 	rects
 }
 
-/// Crop `rect` from `bg_frame`, resize to slot resolution, and alpha-composite `foreground` on top.
-pub fn compose_slot_rgba(bg_frame: &RgbaImage, rect: &SlotRect, foreground: Option<&RgbaImage>) -> RgbaImage {
+/// Crop `rect` from `bg_frame` and resize once to slot pixel resolution.
+pub fn slice_slot_rgba(bg_frame: &RgbaImage, rect: &SlotRect) -> RgbaImage {
 	let fw = bg_frame.width().max(1);
 	let fh = bg_frame.height().max(1);
 	let sx = ((rect.x * fw as f32).round() as u32).min(fw - 1);
@@ -255,11 +259,26 @@ pub fn compose_slot_rgba(bg_frame: &RgbaImage, rect: &SlotRect, foreground: Opti
 	let sh = ((rect.height * fh as f32).round() as u32).clamp(1, fh - sy);
 
 	let cropped = image::imageops::crop_imm(bg_frame, sx, sy, sw, sh).to_image();
-	let mut tile = if cropped.width() == rect.pixel_width && cropped.height() == rect.pixel_height {
+	if cropped.width() == rect.pixel_width && cropped.height() == rect.pixel_height {
 		cropped
 	} else {
 		image::imageops::resize(&cropped, rect.pixel_width, rect.pixel_height, FilterType::Triangle)
-	};
+	}
+}
+
+/// Composite a pre-styled, pre-sized foreground over a pre-sliced background tile.
+pub fn composite_presliced_tile(base_tile: &RgbaImage, styled_fg: Option<&RgbaImage>) -> RgbaImage {
+	let mut tile = base_tile.clone();
+	if let Some(fg) = styled_fg {
+		image::imageops::overlay(&mut tile, fg, 0, 0);
+	}
+	tile
+}
+
+/// Crop `rect` from `bg_frame`, resize to slot resolution, and alpha-composite `foreground` on top.
+#[cfg(test)]
+pub fn compose_slot_rgba(bg_frame: &RgbaImage, rect: &SlotRect, foreground: Option<&RgbaImage>) -> RgbaImage {
+	let mut tile = slice_slot_rgba(bg_frame, rect);
 
 	if let Some(fg) = foreground {
 		if fg.width() == rect.pixel_width && fg.height() == rect.pixel_height {
@@ -329,6 +348,7 @@ pub fn set_policy(device: &str, policy: KeyBackgroundPolicy) {
 		let mut sessions = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
 		let session = sessions.entry(device.to_owned()).or_insert_with(|| DeviceSession::new(String::new()));
 		*session.policy.write().unwrap_or_else(|e| e.into_inner()) = policy;
+		session.policy_version.fetch_add(1, Ordering::Relaxed);
 		session.dirty_reset.store(true, Ordering::Relaxed);
 		session.redraw_notify.clone()
 	};
@@ -345,7 +365,7 @@ pub fn set_policy(device: &str, policy: KeyBackgroundPolicy) {
 
 /// Update or clear the transparent foreground RGBA overlay for a slot.
 pub fn set_slot_foreground(context: &Context, image: Option<RgbaImage>) {
-	let (foregrounds, redraw_notify) = {
+	let (foregrounds, fg_version, redraw_notify) = {
 		let mut sessions = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
 		let session = sessions.entry(context.device.clone()).or_insert_with(|| DeviceSession::new(context.profile.clone()));
 		let mut active_profile = session.profile.write().unwrap_or_else(|e| e.into_inner());
@@ -355,7 +375,7 @@ pub fn set_slot_foreground(context: &Context, image: Option<RgbaImage>) {
 			session.dirty_reset.store(true, Ordering::Relaxed);
 		}
 		drop(active_profile);
-		(session.foregrounds.clone(), session.redraw_notify.clone())
+		(session.foregrounds.clone(), session.fg_version.clone(), session.redraw_notify.clone())
 	};
 
 	let key = (context.controller.clone(), context.position);
@@ -369,6 +389,7 @@ pub fn set_slot_foreground(context: &Context, image: Option<RgbaImage>) {
 		}
 	}
 	drop(map);
+	fg_version.fetch_add(1, Ordering::Relaxed);
 	redraw_notify.notify_one();
 }
 
@@ -387,6 +408,7 @@ pub fn switch_profile(device: &str, new_profile: String) -> bool {
 	if *active_profile != new_profile {
 		*active_profile = new_profile;
 		session.foregrounds.write().unwrap_or_else(|e| e.into_inner()).clear();
+		session.fg_version.fetch_add(1, Ordering::Relaxed);
 		session.dirty_reset.store(true, Ordering::Relaxed);
 	}
 	drop(active_profile);
@@ -445,9 +467,8 @@ pub fn start(device_id: String, profile: String, frames: Vec<RgbaImage>, fps: u8
 	let next_transparent = policy.is_transparent();
 	let clamped_fps = fps.clamp(1, 30);
 	let frame_delay = Duration::from_millis((1000u64 / u64::from(clamped_fps)).max(33));
-	let frames = Arc::new(frames);
 
-	let (generation, profile_handle, policy_handle, foregrounds, redraw_notify, wake_notify, dirty_reset) = {
+	let (generation, profile_handle, policy_handle, policy_version, foregrounds, fg_version, redraw_notify, wake_notify, dirty_reset) = {
 		let mut sessions = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
 		let session = sessions.entry(device_id.clone()).or_insert_with(|| DeviceSession::new(profile.clone()));
 		if let Some(task) = session.task.take() {
@@ -457,16 +478,20 @@ pub fn start(device_id: String, profile: String, frames: Vec<RgbaImage>, fps: u8
 		if *active_profile != profile {
 			*active_profile = profile.clone();
 			session.foregrounds.write().unwrap_or_else(|e| e.into_inner()).clear();
+			session.fg_version.fetch_add(1, Ordering::Relaxed);
 		}
 		drop(active_profile);
 		*session.policy.write().unwrap_or_else(|e| e.into_inner()) = policy;
+		session.policy_version.fetch_add(1, Ordering::Relaxed);
 		session.dirty_reset.store(true, Ordering::Relaxed);
 		session.generation += 1;
 		(
 			session.generation,
 			session.profile.clone(),
 			session.policy.clone(),
+			session.policy_version.clone(),
 			session.foregrounds.clone(),
+			session.fg_version.clone(),
 			session.redraw_notify.clone(),
 			session.wake_notify.clone(),
 			session.dirty_reset.clone(),
@@ -475,10 +500,27 @@ pub fn start(device_id: String, profile: String, frames: Vec<RgbaImage>, fps: u8
 
 	let device_for_task = device_id.clone();
 	let task = tokio::spawn(async move {
+		let rects = Arc::new(rects);
+		let rects_for_slice = rects.clone();
+		let Ok(presliced_frames) = tokio::task::spawn_blocking(move || {
+			frames
+				.iter()
+				.map(|bg_frame| rects_for_slice.iter().map(|rect| slice_slot_rgba(bg_frame, rect)).collect::<Vec<_>>())
+				.collect::<Vec<_>>()
+		})
+		.await
+		else {
+			return;
+		};
+		let presliced_frames = Arc::new(presliced_frames);
+
 		let mut next = Instant::now();
 		let mut index = 0usize;
-		let is_static = frames.len() == 1;
-		let mut last_sent_hashes: HashMap<SlotId, u64> = HashMap::new();
+		let is_static = presliced_frames.len() == 1;
+		let mut last_sent_hashes: Vec<Option<u64>> = vec![None; rects.len()];
+		let mut cached_fg_ver = u64::MAX;
+		let mut cached_policy_ver = u64::MAX;
+		let mut styled_slots: Arc<Vec<Option<RgbaImage>>> = Arc::new(vec![None; rects.len()]);
 
 		loop {
 			if !DEVICES.contains_key(&device_for_task) {
@@ -486,7 +528,7 @@ pub fn start(device_id: String, profile: String, frames: Vec<RgbaImage>, fps: u8
 			}
 
 			if is_device_sleeping(&device_for_task) {
-				last_sent_hashes.clear();
+				last_sent_hashes.fill(None);
 				tokio::select! {
 					_ = wake_notify.notified() => {}
 					_ = tokio::time::sleep(Duration::from_millis(500)) => {}
@@ -496,33 +538,77 @@ pub fn start(device_id: String, profile: String, frames: Vec<RgbaImage>, fps: u8
 			}
 
 			if dirty_reset.swap(false, Ordering::Relaxed) {
-				last_sent_hashes.clear();
+				last_sent_hashes.fill(None);
 			}
 
-			let bg_frame = &frames[index % frames.len()];
-			let active_profile = profile_handle.read().unwrap_or_else(|e| e.into_inner()).clone();
-			let active_policy = policy_handle.read().unwrap_or_else(|e| e.into_inner()).clone();
-			let fg_snapshot = foregrounds.read().unwrap_or_else(|e| e.into_inner()).clone();
-			let mut dirty_slots = Vec::with_capacity(rects.len());
-			for rect in &rects {
-				let slot_key = (rect.controller.clone(), rect.position);
-				let styled_fg = fg_snapshot.get(&slot_key).map(|fg| apply_key_background_policy(fg, &active_policy));
-				let composed = compose_slot_rgba(bg_frame, rect, styled_fg.as_ref());
-				let hash = hash_rgba(&composed);
-				if last_sent_hashes.get(&slot_key).copied() == Some(hash) {
-					continue;
+			let cur_fg_ver = fg_version.load(Ordering::Relaxed);
+			let cur_policy_ver = policy_version.load(Ordering::Relaxed);
+			if cur_fg_ver != cached_fg_ver || cur_policy_ver != cached_policy_ver {
+				let active_policy = policy_handle.read().unwrap_or_else(|e| e.into_inner()).clone();
+				let fg_snapshot = foregrounds.read().unwrap_or_else(|e| e.into_inner()).clone();
+				let rects_for_fg = rects.clone();
+				if let Ok(rebuilt) = tokio::task::spawn_blocking(move || {
+					rects_for_fg
+						.iter()
+						.map(|rect| {
+							let slot_key = (rect.controller.clone(), rect.position);
+							fg_snapshot.get(&slot_key).map(|fg| {
+								let styled = apply_key_background_policy(fg, &active_policy);
+								if styled.width() == rect.pixel_width && styled.height() == rect.pixel_height {
+									styled
+								} else {
+									image::imageops::resize(&styled, rect.pixel_width, rect.pixel_height, FilterType::Triangle)
+								}
+							})
+						})
+						.collect::<Vec<_>>()
+				})
+				.await
+				{
+					styled_slots = Arc::new(rebuilt);
+					cached_fg_ver = cur_fg_ver;
+					cached_policy_ver = cur_policy_ver;
 				}
-				last_sent_hashes.insert(slot_key, hash);
-				dirty_slots.push(crate::events::outbound::devices::RawSlotUpdate {
-					context: Context {
-						device: device_for_task.clone(),
-						profile: active_profile.clone(),
-						controller: rect.controller.clone(),
-						position: rect.position,
-					},
-					rgba: Some(composed),
-				});
 			}
+
+			let active_profile = profile_handle.read().unwrap_or_else(|e| e.into_inner()).clone();
+			let frame_idx = index % presliced_frames.len();
+			let frames_ref = presliced_frames.clone();
+			let styled_ref = styled_slots.clone();
+			let rects_ref = rects.clone();
+			let prev_hashes = last_sent_hashes.clone();
+			let device_clone = device_for_task.clone();
+
+			let Ok((dirty_slots, next_hashes)) = tokio::task::spawn_blocking(move || {
+				let frame_tiles = &frames_ref[frame_idx];
+				let mut dirty = Vec::with_capacity(rects_ref.len());
+				let mut updated_hashes = prev_hashes;
+				for (slot_idx, rect) in rects_ref.iter().enumerate() {
+					let base_tile = &frame_tiles[slot_idx];
+					let styled_fg = styled_ref[slot_idx].as_ref();
+					let composed = composite_presliced_tile(base_tile, styled_fg);
+					let hash = hash_rgba(&composed);
+					if updated_hashes[slot_idx] == Some(hash) {
+						continue;
+					}
+					updated_hashes[slot_idx] = Some(hash);
+					dirty.push(crate::events::outbound::devices::RawSlotUpdate {
+						context: Context {
+							device: device_clone.clone(),
+							profile: active_profile.clone(),
+							controller: rect.controller.clone(),
+							position: rect.position,
+						},
+						rgba: Some(composed),
+					});
+				}
+				(dirty, updated_hashes)
+			})
+			.await
+			else {
+				return;
+			};
+			last_sent_hashes = next_hashes;
 
 			if !dirty_slots.is_empty()
 				&& let Err(error) = crate::events::outbound::devices::write_image_batch_raw(&device_for_task, dirty_slots).await
@@ -541,7 +627,7 @@ pub fn start(device_id: String, profile: String, frames: Vec<RgbaImage>, fps: u8
 				continue;
 			}
 
-			index = (index + 1) % frames.len();
+			index = (index + 1) % presliced_frames.len();
 			next += frame_delay;
 			let now = Instant::now();
 			if next < now {

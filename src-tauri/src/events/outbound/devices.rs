@@ -4,7 +4,7 @@ use crate::encoder_layouts::generate_encoder_image;
 use crate::plugins::{DEVICE_NAMESPACES, info_param::DeviceInfo};
 
 use base64::Engine;
-use image::{DynamicImage, ImageFormat, RgbaImage};
+use image::{ImageFormat, RgbaImage};
 use serde::Serialize;
 use std::io::Cursor;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -154,9 +154,14 @@ fn encode_rgba_to_jpeg(rgba: &RgbaImage, rotate_deg: u16) -> Result<Vec<u8>, any
 		}
 		_ => rgba,
 	};
-	let rgb = DynamicImage::ImageRgba8(source.clone()).to_rgb8();
+	let (w, h) = source.dimensions();
+	let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+	for px in source.as_raw().chunks_exact(4) {
+		rgb.extend_from_slice(&px[..3]);
+	}
 	let mut buf = Vec::new();
-	rgb.write_to(&mut Cursor::new(&mut buf), ImageFormat::Jpeg)?;
+	let mut encoder = image::codecs::jpeg::JpegEncoder::new(&mut buf);
+	encoder.encode(&rgb, w, h, image::ExtendedColorType::Rgb8)?;
 	Ok(buf)
 }
 
@@ -208,42 +213,51 @@ pub async fn write_image_batch_raw(device_id: &str, updates: Vec<RawSlotUpdate>)
 
 	if let Some(plugin) = DEVICE_NAMESPACES.read().await.get(&device_id[..2]).cloned() {
 		if caps.binary_batch {
-			let mut items = Vec::with_capacity(updates.len());
-			for update in updates {
-				match update.rgba {
-					Some(rgba) => {
-						let (format, rotate_deg) = if update.context.controller == "Keypad" && caps.key_rotation.is_some() {
-							(BinaryImageFormat::PreEncodedJpeg, caps.key_rotation.unwrap_or(0))
-						} else {
-							(BinaryImageFormat::Jpeg, 0)
-						};
-						if let Ok(jpeg) = encode_rgba_to_jpeg(&rgba, rotate_deg) {
-							items.push((update.context.controller, update.context.position, format, jpeg));
+			let device_id_owned = device_id.to_owned();
+			let key_rotation = caps.key_rotation;
+			let frame = tokio::task::spawn_blocking(move || {
+				let mut items = Vec::with_capacity(updates.len());
+				for update in updates {
+					match update.rgba {
+						Some(rgba) => {
+							let (format, rotate_deg) = if update.context.controller == "Keypad" && key_rotation.is_some() {
+								(BinaryImageFormat::PreEncodedJpeg, key_rotation.unwrap_or(0))
+							} else {
+								(BinaryImageFormat::Jpeg, 0)
+							};
+							if let Ok(jpeg) = encode_rgba_to_jpeg(&rgba, rotate_deg) {
+								items.push((update.context.controller, update.context.position, format, jpeg));
+							}
+						}
+						None => {
+							items.push((update.context.controller, update.context.position, BinaryImageFormat::None, Vec::new()));
 						}
 					}
-					None => {
-						items.push((update.context.controller, update.context.position, BinaryImageFormat::None, Vec::new()));
-					}
 				}
-			}
-			let frame_id = NEXT_BINARY_FRAME_ID.fetch_add(1, Ordering::Relaxed);
-			let frame = encode_binary_batch(device_id, frame_id, &items);
+				let frame_id = NEXT_BINARY_FRAME_ID.fetch_add(1, Ordering::Relaxed);
+				encode_binary_batch(&device_id_owned, frame_id, &items)
+			})
+			.await?;
 			send_binary_to_plugin(&plugin, frame).await?;
 			return Ok(());
 		}
 	}
 
-	let mut data_url_updates = Vec::with_capacity(updates.len());
-	for update in updates {
-		let data_url = match update.rgba {
-			Some(rgba) => {
-				let jpeg = encode_rgba_to_jpeg(&rgba, 0)?;
-				Some(format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(&jpeg)))
-			}
-			None => None,
-		};
-		data_url_updates.push((update.context, data_url));
-	}
+	let data_url_updates = tokio::task::spawn_blocking(move || -> Result<Vec<_>, anyhow::Error> {
+		let mut out = Vec::with_capacity(updates.len());
+		for update in updates {
+			let data_url = match update.rgba {
+				Some(rgba) => {
+					let jpeg = encode_rgba_to_jpeg(&rgba, 0)?;
+					Some(format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(&jpeg)))
+				}
+				None => None,
+			};
+			out.push((update.context, data_url));
+		}
+		Ok(out)
+	})
+	.await??;
 	write_image_batch(device_id, data_url_updates).await
 }
 
