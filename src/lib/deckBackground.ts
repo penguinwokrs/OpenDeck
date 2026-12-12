@@ -371,7 +371,7 @@ export async function syncDeckBackground(
 		return;
 	}
 
-	const keyBgMode = bg.keyBgMode ?? "transparent";
+	const keyBgMode = bg.keyBgMode == "tinted" ? "tinted" : "transparent";
 	const keyBgOpacity = Math.max(0, Math.min(1, bg.keyBgOpacity ?? 0));
 	const blackKeying = Math.max(0, Math.min(64, Math.round(bg.blackKeying ?? 0)));
 

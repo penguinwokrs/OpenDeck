@@ -19,7 +19,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyBackgroundPolicy {
-	/// `"transparent"` (skip solid fills), `"tinted"` (translucent dark backing), or `"default"` (respect `state.background_colour`).
+	/// `"transparent"` (icon drawn directly over the deck background) or `"tinted"` (translucent dark backing).
+	/// `"none"` is used internally when no deck background is active (keys are opaque).
+	/// A non-black `state.background_colour` is always respected in every mode.
 	pub mode: String,
 	/// Backdrop opacity in `[0.0, 1.0]` used when `mode == "tinted"`.
 	pub opacity: f32,
@@ -38,15 +40,20 @@ impl Default for KeyBackgroundPolicy {
 }
 
 impl KeyBackgroundPolicy {
+	/// Normalise a user-selected mode. Unknown or legacy values (e.g. `"default"`) fall back to `"transparent"`.
+	pub fn normalize_mode(mode: &str) -> String {
+		if mode == "tinted" { "tinted" } else { "transparent" }.to_owned()
+	}
+
 	pub fn from_profile_background(bg: Option<&ProfileBackground>) -> Self {
 		match bg {
 			Some(bg) if bg.enabled => Self {
-				mode: if bg.key_bg_mode.is_empty() { "transparent".to_owned() } else { bg.key_bg_mode.clone() },
+				mode: Self::normalize_mode(&bg.key_bg_mode),
 				opacity: bg.key_bg_opacity.clamp(0.0, 1.0),
 				black_keying: bg.black_keying.min(64),
 			},
 			_ => Self {
-				mode: "default".to_owned(),
+				mode: "none".to_owned(),
 				opacity: 0.0,
 				black_keying: 0,
 			},
@@ -54,7 +61,7 @@ impl KeyBackgroundPolicy {
 	}
 
 	pub fn is_transparent(&self) -> bool {
-		self.mode != "default"
+		self.mode != "none"
 	}
 }
 
@@ -389,9 +396,9 @@ pub fn render_instance_foreground(instance: &ActionInstance, width: u32, height:
 		return canvas;
 	};
 
-	// Respect state.background_colour only when policy mode is "default".
-	if policy.mode == "default"
-		&& !state.background_colour.starts_with("#000000")
+	// A non-black action background colour is an explicit user choice: respect it in every mode
+	// (matches the WebView renderer). Black is treated as "no fill" so the deck background shows through.
+	if !state.background_colour.starts_with("#000000")
 		&& let Some(bg_rgba) = parse_hex_color(&state.background_colour)
 	{
 		for px in canvas.pixels_mut() {
@@ -546,6 +553,15 @@ mod tests {
 		assert_eq!(out.get_pixel(0, 0)[0], 0);
 		assert!(out.get_pixel(0, 0)[3] >= 127 && out.get_pixel(0, 0)[3] <= 128);
 		assert_eq!(*out.get_pixel(4, 4), Rgba([255, 100, 50, 255]));
+	}
+
+	#[test]
+	fn normalizes_legacy_and_unknown_modes_to_transparent() {
+		assert_eq!(KeyBackgroundPolicy::normalize_mode("tinted"), "tinted");
+		assert_eq!(KeyBackgroundPolicy::normalize_mode("transparent"), "transparent");
+		assert_eq!(KeyBackgroundPolicy::normalize_mode("default"), "transparent");
+		assert_eq!(KeyBackgroundPolicy::normalize_mode(""), "transparent");
+		assert!(!KeyBackgroundPolicy::from_profile_background(None).is_transparent());
 	}
 
 	#[test]

@@ -134,7 +134,6 @@
 	"profile_background.key_backdrop": "Key backdrop (all keys)",
 	"profile_background.key_bg_transparent": "Transparent",
 	"profile_background.key_bg_tinted": "Tinted",
-	"profile_background.key_bg_default": "Solid",
 	"profile_background.key_bg_opacity": "Backdrop opacity",
 	"profile_background.black_keying": "Remove black icon backgrounds",
 	"profile_background.off": "Off",

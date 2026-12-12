@@ -1255,12 +1255,12 @@
 					<div class="flex items-center justify-between text-xs">
 						<span class="text-neutral-300">{$t("profile_background.key_backdrop")}</span>
 					</div>
-					<div class="grid grid-cols-3 gap-1.5">
-						{#each [["transparent", $t("profile_background.key_bg_transparent")], ["tinted", $t("profile_background.key_bg_tinted")], ["default", $t("profile_background.key_bg_default")]] as [modeId, modeLabel]}
+					<div class="grid grid-cols-2 gap-1.5">
+						{#each [["transparent", $t("profile_background.key_bg_transparent")], ["tinted", $t("profile_background.key_bg_tinted")]] as [modeId, modeLabel]}
 							<button
 								type="button"
 								class={`py-1.5 px-2 rounded-xl border text-xs font-medium transition-all ${
-									(draft.keyBgMode ?? "transparent") == modeId
+									(draft.keyBgMode == "tinted" ? "tinted" : "transparent") == modeId
 										? "bg-blue-600/25 border-blue-400/70 text-blue-100 shadow-sm"
 										: "bg-neutral-950/70 hover:bg-neutral-800 border-neutral-800 hover:border-neutral-700 text-neutral-400"
 								}`}

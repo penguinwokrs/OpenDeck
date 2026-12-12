@@ -207,7 +207,7 @@ pub async fn set_background_policy(device: String, mode: String, opacity: f32, b
 	crate::deck_background::set_policy(
 		&device,
 		crate::foreground_renderer::KeyBackgroundPolicy {
-			mode,
+			mode: crate::foreground_renderer::KeyBackgroundPolicy::normalize_mode(&mode),
 			opacity: opacity.clamp(0.0, 1.0),
 			black_keying: black_keying.min(64),
 		},
@@ -236,7 +236,7 @@ pub async fn upload_background_frames(
 		.map_err(|err| Error::new(err.to_string()))??;
 
 	let policy = crate::foreground_renderer::KeyBackgroundPolicy {
-		mode: key_bg_mode.unwrap_or_else(|| "transparent".to_owned()),
+		mode: crate::foreground_renderer::KeyBackgroundPolicy::normalize_mode(key_bg_mode.as_deref().unwrap_or_default()),
 		opacity: key_bg_opacity.unwrap_or(0.0).clamp(0.0, 1.0),
 		black_keying: black_keying.unwrap_or(0).min(64),
 	};
