@@ -88,6 +88,7 @@ pub async fn wake_device(device: &str) -> Result<bool, anyhow::Error> {
 	if SLEEPING_DEVICES.remove(device).is_some() {
 		let brightness = crate::store::get_settings().value.brightness;
 		crate::events::outbound::devices::set_device_brightness(device, brightness).await?;
+		crate::deck_background::notify_wake(device);
 		return Ok(true);
 	}
 

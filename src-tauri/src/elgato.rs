@@ -271,6 +271,7 @@ async fn init(device: AsyncStreamDeck, device_id: String) {
 				capabilities: Some(crate::shared::DeviceCapabilities {
 					batch_images: false,
 					has_display: Some(kind.is_visual()),
+					..Default::default()
 				}),
 			},
 		},

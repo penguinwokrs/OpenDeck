@@ -330,6 +330,23 @@ export async function extractBackgroundFrames(device: DeviceDescriptor, backgrou
 const syncGenerations = new Map<string, number>();
 const activeBackgroundSpecs = new Map<string, string>();
 
+function backgroundMediaSpecKey(bg: ProfileBackground): string {
+	return JSON.stringify({
+		enabled: bg.enabled,
+		source: bg.source,
+		mediaType: bg.mediaType,
+		fps: bg.fps,
+		fit: bg.fit,
+		bezelGapRatio: bg.bezelGapRatio,
+		includeEncoders: bg.includeEncoders,
+		scale: bg.scale ?? 1,
+		offsetX: bg.offsetX ?? 0,
+		offsetY: bg.offsetY ?? 0,
+		startSec: bg.startSec ?? null,
+		endSec: bg.endSec ?? null,
+	});
+}
+
 export function resolveEffectiveBackground(
 	profileBackground: ProfileBackground | null | undefined,
 	deviceBackground: ProfileBackground | null | undefined,
@@ -354,7 +371,11 @@ export async function syncDeckBackground(
 		return;
 	}
 
-	const specKey = JSON.stringify(bg);
+	const keyBgMode = bg.keyBgMode ?? "transparent";
+	const keyBgOpacity = Math.max(0, Math.min(1, bg.keyBgOpacity ?? 0));
+	const blackKeying = Math.max(0, Math.min(64, Math.round(bg.blackKeying ?? 0)));
+
+	const specKey = backgroundMediaSpecKey(bg);
 	if (activeBackgroundSpecs.get(device.id) == specKey) {
 		try {
 			const switched: boolean = await invoke("switch_background_profile", {
@@ -363,6 +384,12 @@ export async function syncDeckBackground(
 			});
 			if (syncGenerations.get(device.id) != gen) return;
 			if (switched) {
+				await invoke("set_background_policy", {
+					device: device.id,
+					mode: keyBgMode,
+					opacity: keyBgOpacity,
+					blackKeying,
+				});
 				onStatus?.({ phase: "ready", done: 1, total: 1 });
 				return;
 			}
@@ -390,6 +417,9 @@ export async function syncDeckBackground(
 					fps: clampedFps,
 					bezelGapRatio,
 					includeEncoders,
+					keyBgMode,
+					keyBgOpacity,
+					blackKeying,
 				});
 			},
 			onProgress: (done, total) => {
@@ -411,6 +441,9 @@ export async function syncDeckBackground(
 			fps: clampedFps,
 			bezelGapRatio,
 			includeEncoders,
+			keyBgMode,
+			keyBgOpacity,
+			blackKeying,
 		});
 		activeBackgroundSpecs.set(device.id, specKey);
 		onStatus?.({ phase: "ready", done: frames.length, total: frames.length });
