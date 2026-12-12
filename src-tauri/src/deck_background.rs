@@ -482,9 +482,18 @@ pub fn remove_device(device: &str) {
 	}
 }
 
-/// Start (or replace) full-deck background playback for a device/profile.
-pub fn start(device_id: String, profile: String, frames: Vec<RgbaImage>, fps: u8, bezel_gap_ratio: f32, include_encoders: bool, policy: KeyBackgroundPolicy) -> Result<(), anyhow::Error> {
-	if frames.is_empty() {
+/// Start (or replace) full-deck background playback directly from encoded data URLs,
+/// decoding one frame at a time to avoid peak RGBA memory spikes for longer loops (e.g. 360 frames @ 30fps).
+pub fn start_from_data_urls(
+	device_id: String,
+	profile: String,
+	data_urls: Vec<String>,
+	fps: u8,
+	bezel_gap_ratio: f32,
+	include_encoders: bool,
+	policy: KeyBackgroundPolicy,
+) -> Result<(), anyhow::Error> {
+	if data_urls.is_empty() {
 		stop_device(&device_id);
 		return Ok(());
 	}
@@ -564,10 +573,12 @@ pub fn start(device_id: String, profile: String, frames: Vec<RgbaImage>, fps: u8
 		if use_hw_bg_layer {
 			let (canvas_w, canvas_h) = hw_canvas;
 			let Ok(preencoded_bg_jpegs) = tokio::task::spawn_blocking(move || {
-				frames
-					.iter()
-					.filter_map(|bg_frame| {
-						let prepared = prepare_hardware_bg_frame(bg_frame, canvas_w, canvas_h, &hw_mask_rects);
+				data_urls
+					.into_iter()
+					.take(450)
+					.filter_map(|url| {
+						let bg_frame = decode_data_url_rgba(&url).ok()?;
+						let prepared = prepare_hardware_bg_frame(&bg_frame, canvas_w, canvas_h, &hw_mask_rects);
 						crate::events::outbound::devices::encode_rgba_to_jpeg(&prepared, hw_bg_rotation).ok()
 					})
 					.collect::<Vec<_>>()
@@ -702,15 +713,22 @@ pub fn start(device_id: String, profile: String, frames: Vec<RgbaImage>, fps: u8
 
 		let rects_for_slice = rects.clone();
 		let Ok(presliced_frames) = tokio::task::spawn_blocking(move || {
-			frames
-				.iter()
-				.map(|bg_frame| rects_for_slice.iter().map(|rect| slice_slot_rgba(bg_frame, rect)).collect::<Vec<_>>())
+			data_urls
+				.into_iter()
+				.take(180)
+				.filter_map(|url| {
+					let bg_frame = decode_data_url_rgba(&url).ok()?;
+					Some(rects_for_slice.iter().map(|rect| slice_slot_rgba(&bg_frame, rect)).collect::<Vec<_>>())
+				})
 				.collect::<Vec<_>>()
 		})
 		.await
 		else {
 			return;
 		};
+		if presliced_frames.is_empty() {
+			return;
+		}
 		let presliced_frames = Arc::new(presliced_frames);
 
 		let mut next = Instant::now();

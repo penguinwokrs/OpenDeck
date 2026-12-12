@@ -7,7 +7,7 @@ import { getWebserverUrl } from "$lib/ports";
 
 import { invoke } from "@tauri-apps/api/core";
 
-export const MAX_EXTRACTED_FRAMES = 120;
+export const MAX_EXTRACTED_FRAMES = 360;
 const DISPLAYLESS_DEVICE_TYPES = new Set([5, 6]); // Stream Deck Pedal, Corsair G-Keys
 
 export function deviceSupportsBackground(device: DeviceDescriptor | null | undefined): boolean {
