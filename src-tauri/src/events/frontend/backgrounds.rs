@@ -231,18 +231,14 @@ pub async fn upload_background_frames(
 		return Ok(());
 	}
 
-	let decoded = tokio::task::spawn_blocking(move || frames.iter().take(180).map(|frame| crate::deck_background::decode_data_url_rgba(frame)).collect::<Result<Vec<_>, _>>())
-		.await
-		.map_err(|err| Error::new(err.to_string()))??;
-
 	let policy = crate::foreground_renderer::KeyBackgroundPolicy {
 		mode: crate::foreground_renderer::KeyBackgroundPolicy::normalize_mode(key_bg_mode.as_deref().unwrap_or_default()),
 		opacity: key_bg_opacity.unwrap_or(0.0).clamp(0.0, 1.0),
 		black_keying: black_keying.unwrap_or(0).min(64),
 	};
-	let frame_count = decoded.len();
+	let frame_count = frames.len();
 	log::info!("Starting deck background on {device} (profile {profile}): {frame_count} frames @ {fps} fps");
-	crate::deck_background::start(device, profile, decoded, fps, bezel_gap_ratio, include_encoders, policy)?;
+	crate::deck_background::start_from_data_urls(device, profile, frames, fps, bezel_gap_ratio, include_encoders, policy)?;
 	Ok(())
 }
 

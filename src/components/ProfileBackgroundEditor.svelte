@@ -58,7 +58,7 @@
 		accentColor?: string | null;
 	};
 
-	const FPS_PRESETS = [5, 10, 15, 20];
+	const FPS_PRESETS = [10, 15, 20, 30];
 
 	type BackgroundScope = "device" | "profile";
 
