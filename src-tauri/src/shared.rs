@@ -157,6 +157,8 @@ pub struct DeviceCapabilities {
 	pub batch_images: bool,
 	#[serde(default)]
 	pub binary_batch: bool,
+	#[serde(default)]
+	pub hardware_background_layer: bool,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub key_rotation: Option<u16>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
