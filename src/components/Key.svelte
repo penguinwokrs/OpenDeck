@@ -331,7 +331,7 @@
 		class:outline-solid={showCanvasOutline}
 		class:rounded-full!={roundedFull}
 		class:rounded-lg!={context?.controller == "Infobar"}
-		class:bg-black={slot != null && (!backgroundActive || keyBgMode == "default")}
+		class:bg-black={slot != null && !backgroundActive}
 		{width}
 		{height}
 		draggable={slot != null}
