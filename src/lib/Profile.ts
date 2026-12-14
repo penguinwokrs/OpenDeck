@@ -13,6 +13,9 @@ export type ProfileBackground = {
 	offsetY?: number;
 	startSec?: number | null;
 	endSec?: number | null;
+	keyBgMode?: "transparent" | "tinted" | string;
+	keyBgOpacity?: number;
+	blackKeying?: number;
 };
 
 export type Profile = {

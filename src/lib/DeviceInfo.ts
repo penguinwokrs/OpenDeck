@@ -13,6 +13,9 @@ export const SUPPORTED_DEVICE_LAYOUT_VERSION = 1;
 
 export type DeviceCapabilities = {
 	batchImages?: boolean;
+	binaryBatch?: boolean;
+	hardwareBackgroundLayer?: boolean;
+	keyRotation?: number;
 	hasDisplay?: boolean;
 };
 

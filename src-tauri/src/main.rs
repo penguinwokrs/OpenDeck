@@ -8,6 +8,7 @@ mod device_sleep;
 mod elgato;
 mod encoder_layouts;
 mod events;
+mod foreground_renderer;
 mod plugins;
 mod power_events;
 mod shared;
@@ -91,6 +92,7 @@ async fn main() {
 			frontend::backgrounds::import_background_asset,
 			frontend::backgrounds::save_background_asset,
 			frontend::backgrounds::switch_background_profile,
+			frontend::backgrounds::set_background_policy,
 			frontend::backgrounds::list_background_sources,
 			frontend::backgrounds::import_background_from_source,
 			frontend::backgrounds::upload_background_frames,

@@ -155,6 +155,12 @@ impl DeviceLayoutControl {
 pub struct DeviceCapabilities {
 	#[serde(default)]
 	pub batch_images: bool,
+	#[serde(default)]
+	pub binary_batch: bool,
+	#[serde(default)]
+	pub hardware_background_layer: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub key_rotation: Option<u16>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub has_display: Option<bool>,
 }
@@ -644,6 +650,9 @@ fn default_bg_include_encoders() -> bool {
 fn default_bg_scale() -> f32 {
 	1.0
 }
+fn default_key_bg_mode() -> String {
+	"transparent".to_owned()
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -672,6 +681,12 @@ pub struct ProfileBackground {
 	pub start_sec: Option<f32>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub end_sec: Option<f32>,
+	#[serde(default = "default_key_bg_mode")]
+	pub key_bg_mode: String,
+	#[serde(default)]
+	pub key_bg_opacity: f32,
+	#[serde(default)]
+	pub black_keying: u8,
 }
 
 impl Default for ProfileBackground {
@@ -689,6 +704,9 @@ impl Default for ProfileBackground {
 			offset_y: 0.0,
 			start_sec: None,
 			end_sec: None,
+			key_bg_mode: default_key_bg_mode(),
+			key_bg_opacity: 0.0,
+			black_keying: 0,
 		}
 	}
 }

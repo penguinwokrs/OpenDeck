@@ -47,6 +47,8 @@
 	export let displayHeight: number | undefined = undefined;
 	export let directSize: boolean = false;
 	export let backgroundActive: boolean = false;
+	export let keyBgMode: string = "transparent";
+	export let keyBgOpacity: number = 0;
 	let pressed: boolean = false;
 
 	let state: ActionState | undefined;
@@ -308,7 +310,12 @@
 	$: wrapperStyle = directSize
 		? `width: ${resolvedDisplayWidth}px; height: ${resolvedDisplayHeight}px;`
 		: `transform: scale(${(112 /* desired inner size */ / size) * scale});`;
-	$: canvasStyle = directSize ? "width: 100%; height: 100%;" : `margin: ${-((size + 3 * 2 /* border */ - 132) /* desired outer size */ / 2)}px;`;
+	$: backdropStyle =
+		slot != null && backgroundActive && keyBgMode == "tinted" && keyBgOpacity > 0
+			? ` background-color: rgba(0, 0, 0, ${Math.max(0, Math.min(1, keyBgOpacity)).toFixed(2)});`
+			: "";
+	$: canvasStyle =
+		(directSize ? "width: 100%; height: 100%;" : `margin: ${-((size + 3 * 2 /* border */ - 132) /* desired outer size */ / 2)}px;`) + backdropStyle;
 	$: isSelected = active && ((slot && $inspectedInstance == slot.context) || (context && $inspectedInstance == context));
 	$: showCanvasOutline = isSelected && (!isTouchPanelZone || slot != null);
 	$: roundedFull = isCircle ?? context?.controller == "Encoder";

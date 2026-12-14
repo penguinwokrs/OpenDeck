@@ -1,12 +1,55 @@
-use super::{send_to_all_plugins, send_to_plugin};
+use super::{send_binary_to_plugin, send_to_all_plugins, send_to_plugin};
 
 use crate::encoder_layouts::generate_encoder_image;
 use crate::plugins::{DEVICE_NAMESPACES, info_param::DeviceInfo};
 
 use base64::Engine;
-use image::ImageFormat;
+use image::{ImageFormat, RgbaImage};
 use serde::Serialize;
 use std::io::Cursor;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+const BINARY_BATCH_MAGIC: &[u8; 4] = b"ODBF";
+const BINARY_BATCH_VERSION: u8 = 1;
+static NEXT_BINARY_FRAME_ID: AtomicU32 = AtomicU32::new(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum BinaryImageFormat {
+	None = 0,
+	Jpeg = 1,
+	Png = 2,
+	PreEncodedJpeg = 3,
+}
+
+pub struct RawSlotUpdate {
+	pub context: crate::shared::Context,
+	pub rgba: Option<RgbaImage>,
+}
+
+#[derive(Serialize)]
+#[allow(non_snake_case)]
+struct DeviceBackgroundDidChangeEvent {
+	event: &'static str,
+	device: String,
+	backgroundTransparent: bool,
+}
+
+pub async fn device_background_did_change(device: &str, background_transparent: bool) -> Result<(), anyhow::Error> {
+	let targets: Vec<String> = crate::plugins::BACKGROUND_EVENT_PLUGINS.read().await.iter().cloned().collect();
+	if targets.is_empty() {
+		return Ok(());
+	}
+	let event = DeviceBackgroundDidChangeEvent {
+		event: "deviceBackgroundDidChange",
+		device: device.to_owned(),
+		backgroundTransparent: background_transparent,
+	};
+	for plugin in targets {
+		let _ = send_to_plugin(&plugin, &event).await;
+	}
+	Ok(())
+}
 
 #[derive(Serialize)]
 #[allow(non_snake_case)]
@@ -98,6 +141,188 @@ pub async fn write_encoder_image(context: &crate::shared::Context, image: image:
 	} else {
 		Ok(false)
 	}
+}
+
+pub fn encode_rgba_to_jpeg(rgba: &RgbaImage, rotate_deg: u16) -> Result<Vec<u8>, anyhow::Error> {
+	let rotated;
+	let source = match rotate_deg % 360 {
+		90 => {
+			rotated = image::imageops::rotate90(rgba);
+			&rotated
+		}
+		180 => {
+			rotated = image::imageops::rotate180(rgba);
+			&rotated
+		}
+		270 => {
+			rotated = image::imageops::rotate270(rgba);
+			&rotated
+		}
+		_ => rgba,
+	};
+	let (w, h) = source.dimensions();
+	let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+	for px in source.as_raw().chunks_exact(4) {
+		rgb.extend_from_slice(&px[..3]);
+	}
+	let mut buf = Vec::new();
+	let mut encoder = image::codecs::jpeg::JpegEncoder::new(&mut buf);
+	encoder.encode(&rgb, w, h, image::ExtendedColorType::Rgb8)?;
+	Ok(buf)
+}
+
+fn encode_rgba_to_png(rgba: &RgbaImage) -> Result<Vec<u8>, anyhow::Error> {
+	let mut buf = Vec::new();
+	rgba.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)?;
+	Ok(buf)
+}
+
+pub fn encode_binary_batch(device_id: &str, frame_id: u32, items: &[(Option<String>, Option<u8>, BinaryImageFormat, Vec<u8>)]) -> Vec<u8> {
+	let device_bytes = device_id.as_bytes();
+	let device_len = u16::try_from(device_bytes.len()).unwrap_or(u16::MAX) as usize;
+	let slot_count = u16::try_from(items.len()).unwrap_or(u16::MAX) as usize;
+	let payload_total: usize = items.iter().take(slot_count).map(|(_, _, _, data)| 7 + data.len()).sum();
+
+	let mut buf = Vec::with_capacity(14 + device_len + payload_total);
+	buf.extend_from_slice(BINARY_BATCH_MAGIC);
+	buf.push(BINARY_BATCH_VERSION);
+	buf.push(0); // flags
+	buf.extend_from_slice(&(device_len as u16).to_be_bytes());
+	buf.extend_from_slice(&device_bytes[..device_len]);
+	buf.extend_from_slice(&frame_id.to_be_bytes());
+	buf.extend_from_slice(&(slot_count as u16).to_be_bytes());
+
+	for (controller, position, format, data) in items.iter().take(slot_count) {
+		let controller_tag = match controller.as_deref() {
+			Some("Keypad") => 1u8,
+			Some("Encoder") => 2u8,
+			Some("Infobar") => 3u8,
+			_ => 0u8,
+		};
+		buf.push(controller_tag);
+		buf.push(position.unwrap_or(u8::MAX));
+		buf.push(*format as u8);
+		buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
+		buf.extend_from_slice(data);
+	}
+
+	buf
+}
+
+/// Send a single pre-encoded full-canvas background frame (`controller = None`, `position = None`)
+/// to a device plugin that supports `capabilities.hardwareBackgroundLayer`.
+pub async fn write_hardware_background_frame(device_id: &str, pre_encoded_jpeg: Vec<u8>) -> Result<(), anyhow::Error> {
+	if let Some(plugin) = DEVICE_NAMESPACES.read().await.get(&device_id[..2]).cloned() {
+		let frame_id = NEXT_BINARY_FRAME_ID.fetch_add(1, Ordering::Relaxed);
+		let frame = encode_binary_batch(device_id, frame_id, &[(None, None, BinaryImageFormat::PreEncodedJpeg, pre_encoded_jpeg)]);
+		send_binary_to_plugin(&plugin, frame).await?;
+	}
+	Ok(())
+}
+
+/// Clear the hardware background layer (`controller = None`, `position = None`, `format = None`).
+pub async fn write_hardware_background_clear(device_id: &str) -> Result<(), anyhow::Error> {
+	if let Some(plugin) = DEVICE_NAMESPACES.read().await.get(&device_id[..2]).cloned() {
+		let frame_id = NEXT_BINARY_FRAME_ID.fetch_add(1, Ordering::Relaxed);
+		let frame = encode_binary_batch(device_id, frame_id, &[(None, None, BinaryImageFormat::None, Vec::new())]);
+		send_binary_to_plugin(&plugin, frame).await?;
+	}
+	Ok(())
+}
+
+/// Send transparent RGBA PNG foreground overlays for changed slots to a device that supports
+/// `capabilities.hardwareBackgroundLayer`.
+pub async fn write_foreground_png_batch(device_id: &str, updates: Vec<RawSlotUpdate>) -> Result<(), anyhow::Error> {
+	if updates.is_empty() {
+		return Ok(());
+	}
+	let Some(plugin) = DEVICE_NAMESPACES.read().await.get(&device_id[..2]).cloned() else {
+		return Ok(());
+	};
+	let device_id_owned = device_id.to_owned();
+	let frame = tokio::task::spawn_blocking(move || {
+		let mut items = Vec::with_capacity(updates.len());
+		for update in updates {
+			match update.rgba {
+				Some(rgba) => {
+					if let Ok(png) = encode_rgba_to_png(&rgba) {
+						items.push((Some(update.context.controller), Some(update.context.position), BinaryImageFormat::Png, png));
+					}
+				}
+				None => {
+					items.push((Some(update.context.controller), Some(update.context.position), BinaryImageFormat::None, Vec::new()));
+				}
+			}
+		}
+		let frame_id = NEXT_BINARY_FRAME_ID.fetch_add(1, Ordering::Relaxed);
+		encode_binary_batch(&device_id_owned, frame_id, &items)
+	})
+	.await?;
+	send_binary_to_plugin(&plugin, frame).await
+}
+
+/// High-performance raw RGBA batch writer.
+///
+/// Transport selection (automatic negotiation via `capabilities`):
+/// 1. `capabilities.binaryBatch`: encodes raw JPEG bytes directly (pre-rotated for `Keypad` when
+///    `capabilities.keyRotation` is set) into a single `ODBF` v1 WebSocket Binary Frame (zero Base64).
+/// 2. `capabilities.batchImages`: falls back to JSON `setImages`.
+/// 3. Legacy plugins / Elgato: falls back to `setImage` / `elgato::write_image_batch`.
+pub async fn write_image_batch_raw(device_id: &str, updates: Vec<RawSlotUpdate>) -> Result<(), anyhow::Error> {
+	if updates.is_empty() {
+		return Ok(());
+	}
+
+	let caps = crate::shared::DEVICES.get(device_id).and_then(|d| d.capabilities.clone()).unwrap_or_default();
+
+	if let Some(plugin) = DEVICE_NAMESPACES.read().await.get(&device_id[..2]).cloned() {
+		if caps.binary_batch {
+			let device_id_owned = device_id.to_owned();
+			let key_rotation = caps.key_rotation;
+			let frame = tokio::task::spawn_blocking(move || {
+				let mut items = Vec::with_capacity(updates.len());
+				for update in updates {
+					match update.rgba {
+						Some(rgba) => {
+							let (format, rotate_deg) = if update.context.controller == "Keypad" && key_rotation.is_some() {
+								(BinaryImageFormat::PreEncodedJpeg, key_rotation.unwrap_or(0))
+							} else {
+								(BinaryImageFormat::Jpeg, 0)
+							};
+							if let Ok(jpeg) = encode_rgba_to_jpeg(&rgba, rotate_deg) {
+								items.push((Some(update.context.controller), Some(update.context.position), format, jpeg));
+							}
+						}
+						None => {
+							items.push((Some(update.context.controller), Some(update.context.position), BinaryImageFormat::None, Vec::new()));
+						}
+					}
+				}
+				let frame_id = NEXT_BINARY_FRAME_ID.fetch_add(1, Ordering::Relaxed);
+				encode_binary_batch(&device_id_owned, frame_id, &items)
+			})
+			.await?;
+			send_binary_to_plugin(&plugin, frame).await?;
+			return Ok(());
+		}
+	}
+
+	let data_url_updates = tokio::task::spawn_blocking(move || -> Result<Vec<_>, anyhow::Error> {
+		let mut out = Vec::with_capacity(updates.len());
+		for update in updates {
+			let data_url = match update.rgba {
+				Some(rgba) => {
+					let jpeg = encode_rgba_to_jpeg(&rgba, 0)?;
+					Some(format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(&jpeg)))
+				}
+				None => None,
+			};
+			out.push((update.context, data_url));
+		}
+		Ok(out)
+	})
+	.await??;
+	write_image_batch(device_id, data_url_updates).await
 }
 
 /// Write a full frame batch of images to a device.
@@ -288,5 +513,42 @@ mod tests {
 		assert_eq!(payload["images"][0]["controller"], "Keypad");
 		assert_eq!(payload["images"][1]["position"], 3);
 		assert!(payload["images"][1]["image"].is_null());
+	}
+
+	#[test]
+	fn encodes_binary_batch_frame_header_and_slots() {
+		let frame = encode_binary_batch(
+			"dev-1",
+			7,
+			&[
+				(Some("Keypad".to_owned()), Some(2), BinaryImageFormat::PreEncodedJpeg, vec![0xFF, 0xD8, 0xFF, 0xD9]),
+				(Some("Encoder".to_owned()), Some(0), BinaryImageFormat::None, vec![]),
+				(None, None, BinaryImageFormat::PreEncodedJpeg, vec![0xAA, 0xBB]),
+			],
+		);
+		assert_eq!(&frame[0..4], b"ODBF");
+		assert_eq!(frame[4], 1);
+		assert_eq!(u16::from_be_bytes([frame[6], frame[7]]), 5);
+		assert_eq!(&frame[8..13], b"dev-1");
+		assert_eq!(u32::from_be_bytes([frame[13], frame[14], frame[15], frame[16]]), 7);
+		assert_eq!(u16::from_be_bytes([frame[17], frame[18]]), 3);
+		// Slot 0: Keypad(1), pos 2, PreEncodedJpeg(3), len 4
+		assert_eq!(frame[19], 1);
+		assert_eq!(frame[20], 2);
+		assert_eq!(frame[21], 3);
+		assert_eq!(u32::from_be_bytes([frame[22], frame[23], frame[24], frame[25]]), 4);
+		assert_eq!(&frame[26..30], &[0xFF, 0xD8, 0xFF, 0xD9]);
+		// Slot 1: Encoder(2), pos 0, None(0), len 0
+		assert_eq!(frame[30], 2);
+		assert_eq!(frame[31], 0);
+		assert_eq!(frame[32], 0);
+		assert_eq!(u32::from_be_bytes([frame[33], frame[34], frame[35], frame[36]]), 0);
+		// Slot 2: Background(0), pos None(0xFF), PreEncodedJpeg(3), len 2
+		assert_eq!(frame[37], 0);
+		assert_eq!(frame[38], u8::MAX);
+		assert_eq!(frame[39], 3);
+		assert_eq!(u32::from_be_bytes([frame[40], frame[41], frame[42], frame[43]]), 2);
+		assert_eq!(&frame[44..46], &[0xAA, 0xBB]);
+		assert_eq!(frame.len(), 46);
 	}
 }

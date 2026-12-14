@@ -203,18 +203,42 @@ pub async fn switch_background_profile(device: String, profile: String) -> Resul
 }
 
 #[command]
-pub async fn upload_background_frames(device: String, profile: String, frames: Vec<String>, fps: u8, bezel_gap_ratio: f32, include_encoders: bool) -> Result<(), Error> {
+pub async fn set_background_policy(device: String, mode: String, opacity: f32, black_keying: u8) -> Result<(), Error> {
+	crate::deck_background::set_policy(
+		&device,
+		crate::foreground_renderer::KeyBackgroundPolicy {
+			mode: crate::foreground_renderer::KeyBackgroundPolicy::normalize_mode(&mode),
+			opacity: opacity.clamp(0.0, 1.0),
+			black_keying: black_keying.min(64),
+		},
+	);
+	Ok(())
+}
+
+#[command]
+pub async fn upload_background_frames(
+	device: String,
+	profile: String,
+	frames: Vec<String>,
+	fps: u8,
+	bezel_gap_ratio: f32,
+	include_encoders: bool,
+	key_bg_mode: Option<String>,
+	key_bg_opacity: Option<f32>,
+	black_keying: Option<u8>,
+) -> Result<(), Error> {
 	if Some(&profile) != crate::store::profiles::DEVICE_STORES.write().await.get_selected_profile(&device).ok().as_ref() {
 		return Ok(());
 	}
 
-	let decoded = tokio::task::spawn_blocking(move || frames.iter().take(180).map(|frame| crate::deck_background::decode_data_url_rgba(frame)).collect::<Result<Vec<_>, _>>())
-		.await
-		.map_err(|err| Error::new(err.to_string()))??;
-
-	let frame_count = decoded.len();
+	let policy = crate::foreground_renderer::KeyBackgroundPolicy {
+		mode: crate::foreground_renderer::KeyBackgroundPolicy::normalize_mode(key_bg_mode.as_deref().unwrap_or_default()),
+		opacity: key_bg_opacity.unwrap_or(0.0).clamp(0.0, 1.0),
+		black_keying: black_keying.unwrap_or(0).min(64),
+	};
+	let frame_count = frames.len();
 	log::info!("Starting deck background on {device} (profile {profile}): {frame_count} frames @ {fps} fps");
-	crate::deck_background::start(device, profile, decoded, fps, bezel_gap_ratio, include_encoders)?;
+	crate::deck_background::start_from_data_urls(device, profile, frames, fps, bezel_gap_ratio, include_encoders, policy)?;
 	Ok(())
 }
 
@@ -355,6 +379,7 @@ mod tests {
 			offset_y: 0.0,
 			start_sec: None,
 			end_sec: None,
+			..ProfileBackground::default()
 		};
 
 		let device_bg = make_bg("shared.mp4", true);

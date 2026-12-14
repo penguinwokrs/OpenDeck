@@ -58,7 +58,7 @@
 		accentColor?: string | null;
 	};
 
-	const FPS_PRESETS = [5, 10, 15, 20];
+	const FPS_PRESETS = [10, 15, 20, 30];
 
 	type BackgroundScope = "device" | "profile";
 
@@ -104,6 +104,9 @@
 			offsetY: 0,
 			startSec: null,
 			endSec: null,
+			keyBgMode: "transparent",
+			keyBgOpacity: 0,
+			blackKeying: 0,
 		};
 	}
 
@@ -1247,6 +1250,50 @@
 						<input type="range" class="studio-slider w-full" min="0" max="0.6" step="0.02" bind:value={draft.bezelGapRatio} />
 					</label>
 				{/if}
+
+				<div class="pt-2 border-t border-neutral-800 space-y-2.5">
+					<div class="flex items-center justify-between text-xs">
+						<span class="text-neutral-300">{$t("profile_background.key_backdrop")}</span>
+					</div>
+					<div class="grid grid-cols-2 gap-1.5">
+						{#each [["transparent", $t("profile_background.key_bg_transparent")], ["tinted", $t("profile_background.key_bg_tinted")]] as [modeId, modeLabel]}
+							<button
+								type="button"
+								class={`py-1.5 px-2 rounded-xl border text-xs font-medium transition-all ${
+									(draft.keyBgMode == "tinted" ? "tinted" : "transparent") == modeId
+										? "bg-blue-600/25 border-blue-400/70 text-blue-100 shadow-sm"
+										: "bg-neutral-950/70 hover:bg-neutral-800 border-neutral-800 hover:border-neutral-700 text-neutral-400"
+								}`}
+								on:click={() =>
+									(draft = {
+										...draft,
+										keyBgMode: modeId,
+										keyBgOpacity: modeId == "tinted" && !(draft.keyBgOpacity && draft.keyBgOpacity > 0) ? 0.35 : draft.keyBgOpacity,
+									})}
+							>
+								{modeLabel}
+							</button>
+						{/each}
+					</div>
+
+					{#if (draft.keyBgMode ?? "transparent") == "tinted"}
+						<label class="block space-y-1.5">
+							<div class="flex items-center justify-between text-xs">
+								<span class="text-neutral-300">{$t("profile_background.key_bg_opacity")}</span>
+								<span class="text-neutral-400 tabular-nums">{Math.round((draft.keyBgOpacity ?? 0.35) * 100)}%</span>
+							</div>
+							<input type="range" class="studio-slider w-full" min="0.05" max="0.85" step="0.05" bind:value={draft.keyBgOpacity} />
+						</label>
+					{/if}
+
+					<label class="block space-y-1.5">
+						<div class="flex items-center justify-between text-xs">
+							<span class="text-neutral-300">{$t("profile_background.black_keying")}</span>
+							<span class="text-neutral-400 tabular-nums">{draft.blackKeying ? draft.blackKeying : $t("profile_background.off")}</span>
+						</div>
+						<input type="range" class="studio-slider w-full" min="0" max="48" step="2" bind:value={draft.blackKeying} />
+					</label>
+				</div>
 			</div>
 		</div>
 	</div>
