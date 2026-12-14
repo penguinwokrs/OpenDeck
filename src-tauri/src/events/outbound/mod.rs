@@ -67,10 +67,10 @@ impl GenericInstancePayload {
 
 async fn send_binary_to_plugin(plugin: &str, data: Vec<u8>) -> Result<(), anyhow::Error> {
 	let message = tokio_tungstenite::tungstenite::Message::Binary(data.into());
-	let mut sockets = super::PLUGIN_SOCKETS.lock().await;
+	let sockets = super::PLUGIN_SOCKETS.lock().await;
 
-	if let Some(socket) = sockets.get_mut(plugin) {
-		socket.send(message).await?;
+	if let Some(socket) = sockets.get(plugin) {
+		socket.send(message)?;
 	} else {
 		let mut queues = super::PLUGIN_QUEUES.write().await;
 		if queues.contains_key(plugin) {
