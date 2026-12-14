@@ -48,6 +48,20 @@ struct SetImageEvent {
 	image: Option<String>,
 }
 
+#[derive(Serialize)]
+struct BatchImageItem {
+	controller: Option<String>,
+	position: Option<u8>,
+	image: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SetImagesEvent {
+	event: &'static str,
+	device: String,
+	images: Vec<BatchImageItem>,
+}
+
 /// Show a static image in a slot, stopping any active slot animation.
 pub async fn update_image(context: crate::shared::Context, image: Option<String>) -> Result<(), anyhow::Error> {
 	if context.controller == "Encoder" && image.is_some() {
@@ -84,6 +98,65 @@ pub async fn write_encoder_image(context: &crate::shared::Context, image: image:
 	} else {
 		Ok(false)
 	}
+}
+
+/// Write a full frame batch of images to a device.
+///
+/// Plugins that advertise `capabilities.batchImages: true` receive a single `setImages`
+/// WebSocket message so they can coalesce strip/framebuffer writes and flush once per frame.
+/// Other plugins automatically fall back to sequential `setImage` events.
+/// Directly connected Elgato devices write all slots and flush once at the end.
+pub async fn write_image_batch(device_id: &str, updates: Vec<(crate::shared::Context, Option<String>)>) -> Result<(), anyhow::Error> {
+	if updates.is_empty() {
+		return Ok(());
+	}
+
+	let supports_batch = crate::shared::DEVICES
+		.get(device_id)
+		.and_then(|descriptor| descriptor.capabilities.as_ref().map(|caps| caps.batch_images))
+		.unwrap_or(false);
+
+	if let Some(plugin) = DEVICE_NAMESPACES.read().await.get(&device_id[..2]).cloned() {
+		if supports_batch {
+			let mut items = Vec::with_capacity(updates.len());
+			for (context, image) in updates {
+				items.push(BatchImageItem {
+					controller: Some(context.controller),
+					position: Some(context.position),
+					image,
+				});
+			}
+			send_to_plugin(
+				&plugin,
+				&SetImagesEvent {
+					event: "setImages",
+					device: device_id.to_owned(),
+					images: items,
+				},
+			)
+			.await?;
+			return Ok(());
+		}
+
+		for (context, image) in updates {
+			send_to_plugin(
+				&plugin,
+				&SetImageEvent {
+					event: "setImage",
+					device: context.device,
+					controller: Some(context.controller),
+					position: Some(context.position),
+					image,
+				},
+			)
+			.await?;
+		}
+		return Ok(());
+	} else if device_id.starts_with("sd-") {
+		crate::elgato::write_image_batch(&updates).await?;
+	}
+
+	Ok(())
 }
 
 /// Write an image to a slot without touching animation playback.
@@ -184,4 +257,36 @@ pub async fn set_device_brightness(device: &str, brightness: u8) -> Result<(), a
 	}
 
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn serialises_set_images_batch_event() {
+		let payload = serde_json::to_value(SetImagesEvent {
+			event: "setImages",
+			device: "n4-1".into(),
+			images: vec![
+				BatchImageItem {
+					controller: Some("Keypad".into()),
+					position: Some(0),
+					image: Some("data:image/jpeg;base64,AAAA".into()),
+				},
+				BatchImageItem {
+					controller: Some("Encoder".into()),
+					position: Some(3),
+					image: None,
+				},
+			],
+		})
+		.unwrap();
+		assert_eq!(payload["event"], "setImages");
+		assert_eq!(payload["device"], "n4-1");
+		assert_eq!(payload["images"].as_array().unwrap().len(), 2);
+		assert_eq!(payload["images"][0]["controller"], "Keypad");
+		assert_eq!(payload["images"][1]["position"], 3);
+		assert!(payload["images"][1]["image"].is_null());
+	}
 }
