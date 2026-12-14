@@ -1,6 +1,6 @@
 <script lang="ts">
 	import type { DeviceDescriptor } from "$lib/DeviceInfo";
-	import type { Profile } from "$lib/Profile";
+	import type { Profile, ProfileBackground } from "$lib/Profile";
 
 	import { initPortBase } from "$lib/ports";
 	import { inspectedParentAction } from "$lib/propertyInspector";
@@ -19,6 +19,7 @@
 	let devices: { [id: string]: DeviceDescriptor } = {};
 	let selectedDevice: string;
 	let selectedProfiles: { [id: string]: Profile } = {};
+	let deviceBackgrounds: { [id: string]: ProfileBackground | null } = {};
 
 	initPortBase();
 </script>
@@ -29,10 +30,15 @@
 	<div class="flex flex-col grow min-w-0">
 		<nav class="flex flex-row justify-between items-center p-3" class:hidden={$inspectedParentAction}>
 			<div class="flex flex-col items-start space-y-1">
-				<DeviceSelector bind:devices bind:value={selectedDevice} bind:selectedProfiles bind:this={$deviceSelector} />
+				<DeviceSelector bind:devices bind:value={selectedDevice} bind:selectedProfiles bind:deviceBackgrounds bind:this={$deviceSelector} />
 				{#key selectedDevice}
 					{#if selectedDevice && devices[selectedDevice]}
-						<ProfileManager bind:device={devices[selectedDevice]} bind:profile={selectedProfiles[selectedDevice]} bind:this={$profileManager} />
+						<ProfileManager
+							bind:device={devices[selectedDevice]}
+							bind:profile={selectedProfiles[selectedDevice]}
+							bind:deviceBackground={deviceBackgrounds[selectedDevice]}
+							bind:this={$profileManager}
+						/>
 					{/if}
 				{/key}
 			</div>
@@ -50,7 +56,7 @@
 
 			{#each Object.entries(devices) as [id, device]}
 				{#if device && selectedProfiles[id]}
-					<DeviceView bind:device bind:profile={selectedProfiles[id]} bind:selectedDevice />
+					<DeviceView bind:device bind:profile={selectedProfiles[id]} deviceBackground={deviceBackgrounds[id] ?? null} bind:selectedDevice />
 				{/if}
 			{/each}
 

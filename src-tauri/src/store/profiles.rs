@@ -62,6 +62,7 @@ impl ProfileStores {
 				keys: Vec::new(),
 				sliders: Vec::new(),
 				infobars: Vec::new(),
+				background: None,
 
 				stale: false,
 			};
@@ -186,8 +187,17 @@ impl ProfileStores {
 			}
 		}
 
-		// Reload the new profile
-		self.get_profile_store_mut(device, new_id).await?;
+		// Reload the new profile and rewrite any background asset path moved with the images folder.
+		let store = self.get_profile_store_mut(device, new_id).await?;
+		if let Some(background) = store.value.background.as_mut() {
+			let source_path = std::path::Path::new(&background.source);
+			if source_path.starts_with(&old_images_path)
+				&& let Ok(rel) = source_path.strip_prefix(&old_images_path)
+			{
+				background.source = new_images_path.join(rel).to_string_lossy().into_owned();
+				store.save()?;
+			}
+		}
 
 		Ok(())
 	}
@@ -214,6 +224,8 @@ impl ProfileStores {
 #[derive(Serialize, Deserialize)]
 pub struct DeviceConfig {
 	pub selected_profile: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub background: Option<crate::shared::ProfileBackground>,
 }
 
 impl super::NotProfile for DeviceConfig {}
@@ -223,10 +235,11 @@ pub struct DeviceStores {
 }
 
 impl DeviceStores {
-	pub fn get_selected_profile(&mut self, device: &str) -> Result<String, anyhow::Error> {
+	fn ensure_store(&mut self, device: &str, default_profile: String) -> Result<&mut Store<DeviceConfig>, anyhow::Error> {
 		if !self.stores.contains_key(device) {
 			let default = DeviceConfig {
-				selected_profile: "Default".to_owned(),
+				selected_profile: default_profile,
+				background: None,
 			};
 
 			let store = Store::new(device, &config_dir().join("profiles"), default).context(format!("Failed to create store for device config {}", device))?;
@@ -234,10 +247,13 @@ impl DeviceStores {
 
 			self.stores.insert(device.to_owned(), store);
 		}
+		Ok(self.stores.get_mut(device).unwrap())
+	}
 
-		let from_store = &self.stores.get(device).unwrap().value.selected_profile;
+	pub fn get_selected_profile(&mut self, device: &str) -> Result<String, anyhow::Error> {
+		let from_store = self.ensure_store(device, "Default".to_owned())?.value.selected_profile.clone();
 		let all = get_device_profiles(device)?;
-		if all.contains(from_store) { Ok(from_store.clone()) } else { Ok(all.first().unwrap().clone()) }
+		if all.contains(&from_store) { Ok(from_store) } else { Ok(all.first().unwrap().clone()) }
 	}
 
 	pub fn set_selected_profile(&mut self, device: &str, id: String) -> Result<(), anyhow::Error> {
@@ -246,13 +262,19 @@ impl DeviceStores {
 			store.value.selected_profile = id;
 			store.save()?;
 		} else {
-			let default = DeviceConfig { selected_profile: id };
-
-			let store = Store::new(device, &config_dir().join("profiles"), default).context(format!("Failed to create store for device config {}", device))?;
-			store.save()?;
-
-			self.stores.insert(device.to_owned(), store);
+			let _ = self.ensure_store(device, id)?;
 		}
+		Ok(())
+	}
+
+	pub fn get_device_background(&mut self, device: &str) -> Result<Option<crate::shared::ProfileBackground>, anyhow::Error> {
+		Ok(self.ensure_store(device, "Default".to_owned())?.value.background.clone())
+	}
+
+	pub fn set_device_background(&mut self, device: &str, background: Option<crate::shared::ProfileBackground>) -> Result<(), anyhow::Error> {
+		let store = self.ensure_store(device, "Default".to_owned())?;
+		store.value.background = background;
+		store.save()?;
 		Ok(())
 	}
 }
@@ -432,6 +454,7 @@ mod tests {
 			keys: vec![None; 10],
 			sliders: vec![None; 4],
 			infobars: vec![],
+			background: None,
 			stale: false,
 		};
 		let expanded = DeviceInfo {
