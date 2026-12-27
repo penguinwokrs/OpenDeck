@@ -11,9 +11,15 @@ export type DeviceInfo = {
 
 export const SUPPORTED_DEVICE_LAYOUT_VERSION = 1;
 
+export type DeviceCapabilities = {
+	batchImages?: boolean;
+	hasDisplay?: boolean;
+};
+
 export type DeviceRegistrationMetadata = {
 	layoutVersion?: number;
 	layout?: DeviceLayout;
+	capabilities?: DeviceCapabilities;
 };
 
 export type DeviceDescriptor = DeviceInfo & DeviceRegistrationMetadata;

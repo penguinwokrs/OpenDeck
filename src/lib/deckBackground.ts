@@ -12,6 +12,7 @@ const DISPLAYLESS_DEVICE_TYPES = new Set([5, 6]); // Stream Deck Pedal, Corsair 
 
 export function deviceSupportsBackground(device: DeviceDescriptor | null | undefined): boolean {
 	if (!device) return false;
+	if (device.capabilities?.hasDisplay === false) return false;
 	if (DISPLAYLESS_DEVICE_TYPES.has(device.type)) return false;
 	const layout = getExplicitLayout(device);
 	if (layout) {
