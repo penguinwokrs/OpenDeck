@@ -1,6 +1,6 @@
 <script lang="ts">
 	import type { DeviceDescriptor } from "$lib/DeviceInfo";
-	import type { Profile } from "$lib/Profile";
+	import type { Profile, ProfileBackground } from "$lib/Profile";
 	import { getDeviceCanvasSize } from "$lib/deviceLayout";
 
 	import { t } from "$lib/i18n";
@@ -13,6 +13,7 @@
 	export let devices: { [id: string]: DeviceDescriptor } = {};
 	export let value: string;
 	export let selectedProfiles: { [id: string]: Profile } = {};
+	export let deviceBackgrounds: { [id: string]: ProfileBackground | null } = {};
 
 	let registered: Record<string, string> = {};
 	$: {
@@ -21,7 +22,11 @@
 			const slotSignature = `${device.rows}:${device.columns}:${device.encoders}:${device.touchpoints}:${device.infobars}`;
 			if (!(id in registered)) {
 				(async () => {
-					let profile: Profile = await invoke("get_selected_profile", { device: device.id });
+					const [profile, deviceBg] = await Promise.all([
+						invoke<Profile>("get_selected_profile", { device: device.id }),
+						invoke<ProfileBackground | null>("get_device_background", { device: device.id }),
+					]);
+					deviceBackgrounds[id] = deviceBg;
 					selectedProfiles[id] = profile;
 					await invoke("set_selected_profile", { device: id, id: profile.id });
 				})();
