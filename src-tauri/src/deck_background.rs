@@ -10,15 +10,16 @@
 //! lossy luminance-keying hacks in device drivers.
 
 use crate::device_sleep::is_device_sleeping;
-use crate::shared::{Context, DEVICES, DeviceDescriptor, DeviceLayoutControl};
+use crate::foreground_renderer::{KeyBackgroundPolicy, apply_key_background_policy};
+use crate::shared::{Context, DEVICES, DeviceDescriptor, DeviceLayoutControl, DeviceLayoutSurfaceKind};
 
 use std::collections::HashMap;
-use std::io::Cursor;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::Duration;
 
 use base64::Engine as _;
-use image::{DynamicImage, ImageFormat, RgbaImage, imageops::FilterType};
+use image::{RgbaImage, imageops::FilterType};
 use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
@@ -43,9 +44,31 @@ pub struct SlotRect {
 struct DeviceSession {
 	generation: u64,
 	profile: Arc<RwLock<String>>,
+	policy: Arc<RwLock<KeyBackgroundPolicy>>,
+	policy_version: Arc<AtomicU64>,
 	foregrounds: Arc<RwLock<HashMap<SlotId, RgbaImage>>>,
+	fg_version: Arc<AtomicU64>,
 	redraw_notify: Arc<Notify>,
+	wake_notify: Arc<Notify>,
+	dirty_reset: Arc<AtomicBool>,
 	task: Option<AbortHandle>,
+}
+
+impl DeviceSession {
+	fn new(profile: String) -> Self {
+		Self {
+			generation: 0,
+			profile: Arc::new(RwLock::new(profile)),
+			policy: Arc::new(RwLock::new(KeyBackgroundPolicy::default())),
+			policy_version: Arc::new(AtomicU64::new(0)),
+			foregrounds: Arc::new(RwLock::new(HashMap::new())),
+			fg_version: Arc::new(AtomicU64::new(0)),
+			redraw_notify: Arc::new(Notify::new()),
+			wake_notify: Arc::new(Notify::new()),
+			dirty_reset: Arc::new(AtomicBool::new(true)),
+			task: None,
+		}
+	}
 }
 
 static SESSIONS: LazyLock<Mutex<HashMap<String, DeviceSession>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -226,8 +249,28 @@ pub fn resolve_slot_rects(device: &DeviceDescriptor, bezel_gap_ratio: f32, inclu
 	rects
 }
 
-/// Crop `rect` from `bg_frame`, resize to slot resolution, and alpha-composite `foreground` on top.
-pub fn compose_slot_rgba(bg_frame: &RgbaImage, rect: &SlotRect, foreground: Option<&RgbaImage>) -> RgbaImage {
+/// Resize a full-canvas background frame to `(canvas_w, canvas_h)` and optionally black out
+/// masked regions (e.g. touchstrip when `include_encoders == false`).
+fn prepare_hardware_bg_frame(bg_frame: &RgbaImage, canvas_w: u32, canvas_h: u32, mask_rects: &[(u32, u32, u32, u32)]) -> RgbaImage {
+	let mut canvas = if bg_frame.width() == canvas_w && bg_frame.height() == canvas_h {
+		bg_frame.clone()
+	} else {
+		image::imageops::resize(bg_frame, canvas_w, canvas_h, FilterType::Triangle)
+	};
+	for &(mx, my, mw, mh) in mask_rects {
+		let x_end = (mx + mw).min(canvas_w);
+		let y_end = (my + mh).min(canvas_h);
+		for y in my.min(canvas_h)..y_end {
+			for x in mx.min(canvas_w)..x_end {
+				canvas.put_pixel(x, y, image::Rgba([0, 0, 0, 255]));
+			}
+		}
+	}
+	canvas
+}
+
+/// Crop `rect` from `bg_frame` and resize once to slot pixel resolution.
+pub fn slice_slot_rgba(bg_frame: &RgbaImage, rect: &SlotRect) -> RgbaImage {
 	let fw = bg_frame.width().max(1);
 	let fh = bg_frame.height().max(1);
 	let sx = ((rect.x * fw as f32).round() as u32).min(fw - 1);
@@ -236,11 +279,26 @@ pub fn compose_slot_rgba(bg_frame: &RgbaImage, rect: &SlotRect, foreground: Opti
 	let sh = ((rect.height * fh as f32).round() as u32).clamp(1, fh - sy);
 
 	let cropped = image::imageops::crop_imm(bg_frame, sx, sy, sw, sh).to_image();
-	let mut tile = if cropped.width() == rect.pixel_width && cropped.height() == rect.pixel_height {
+	if cropped.width() == rect.pixel_width && cropped.height() == rect.pixel_height {
 		cropped
 	} else {
 		image::imageops::resize(&cropped, rect.pixel_width, rect.pixel_height, FilterType::Triangle)
-	};
+	}
+}
+
+/// Composite a pre-styled, pre-sized foreground over a pre-sliced background tile.
+pub fn composite_presliced_tile(base_tile: &RgbaImage, styled_fg: Option<&RgbaImage>) -> RgbaImage {
+	let mut tile = base_tile.clone();
+	if let Some(fg) = styled_fg {
+		image::imageops::overlay(&mut tile, fg, 0, 0);
+	}
+	tile
+}
+
+/// Crop `rect` from `bg_frame`, resize to slot resolution, and alpha-composite `foreground` on top.
+#[cfg(test)]
+pub fn compose_slot_rgba(bg_frame: &RgbaImage, rect: &SlotRect, foreground: Option<&RgbaImage>) -> RgbaImage {
+	let mut tile = slice_slot_rgba(bg_frame, rect);
 
 	if let Some(fg) = foreground {
 		if fg.width() == rect.pixel_width && fg.height() == rect.pixel_height {
@@ -254,11 +312,15 @@ pub fn compose_slot_rgba(bg_frame: &RgbaImage, rect: &SlotRect, foreground: Opti
 	tile
 }
 
-fn encode_jpeg_data_url(rgba: &RgbaImage) -> Result<String, anyhow::Error> {
-	let rgb = DynamicImage::ImageRgba8(rgba.clone()).to_rgb8();
-	let mut buf = Vec::new();
-	rgb.write_to(&mut Cursor::new(&mut buf), ImageFormat::Jpeg)?;
-	Ok(format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(&buf)))
+/// Fast 64-bit FNV-1a hash over RGBA pixel bytes for dirty-slot diff skipping.
+pub fn hash_rgba(img: &RgbaImage) -> u64 {
+	let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+	for &b in img.as_raw() {
+		hash ^= u64::from(b);
+		hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+	}
+	hash ^= (u64::from(img.width()) << 32) | u64::from(img.height());
+	hash
 }
 
 pub fn decode_data_url_rgba(data_url: &str) -> Result<RgbaImage, anyhow::Error> {
@@ -267,24 +329,73 @@ pub fn decode_data_url_rgba(data_url: &str) -> Result<RgbaImage, anyhow::Error> 
 	Ok(image::load_from_memory(&bytes)?.to_rgba8())
 }
 
+/// Returns `true` if a live deck background playback session is currently running on `device`.
+pub fn is_running(device: &str) -> bool {
+	let sessions = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+	sessions.get(device).and_then(|s| s.task.as_ref()).is_some_and(|task| !task.is_finished())
+}
+
+/// Returns `true` when `device` has an active background session with a transparent/tinted key policy.
+pub fn is_background_transparent(device: &str) -> bool {
+	let sessions = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+	let Some(session) = sessions.get(device) else {
+		return false;
+	};
+	let running = session.task.as_ref().is_some_and(|task| !task.is_finished());
+	running && session.policy.read().unwrap_or_else(|e| e.into_inner()).is_transparent()
+}
+
+/// Wake an active background session immediately when a device returns from sleep.
+pub fn notify_wake(device: &str) {
+	let notify = {
+		let sessions = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+		sessions.get(device).map(|s| {
+			s.dirty_reset.store(true, Ordering::Relaxed);
+			(s.wake_notify.clone(), s.redraw_notify.clone())
+		})
+	};
+	if let Some((wake, redraw)) = notify {
+		wake.notify_one();
+		redraw.notify_one();
+	}
+}
+
+/// Update the live non-destructive key background policy (`transparent` / `tinted` / `default` + `black_keying`)
+/// without restarting background playback or re-extracting video frames.
+pub fn set_policy(device: &str, policy: KeyBackgroundPolicy) {
+	let prev_transparent = is_background_transparent(device);
+	let redraw_notify = {
+		let mut sessions = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+		let session = sessions.entry(device.to_owned()).or_insert_with(|| DeviceSession::new(String::new()));
+		*session.policy.write().unwrap_or_else(|e| e.into_inner()) = policy;
+		session.policy_version.fetch_add(1, Ordering::Relaxed);
+		session.dirty_reset.store(true, Ordering::Relaxed);
+		session.redraw_notify.clone()
+	};
+	redraw_notify.notify_one();
+
+	let next_transparent = is_background_transparent(device);
+	if prev_transparent != next_transparent {
+		let device_id = device.to_owned();
+		tokio::spawn(async move {
+			let _ = crate::events::outbound::devices::device_background_did_change(&device_id, next_transparent).await;
+		});
+	}
+}
+
 /// Update or clear the transparent foreground RGBA overlay for a slot.
 pub fn set_slot_foreground(context: &Context, image: Option<RgbaImage>) {
-	let (foregrounds, redraw_notify) = {
+	let (foregrounds, fg_version, redraw_notify) = {
 		let mut sessions = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
-		let session = sessions.entry(context.device.clone()).or_insert_with(|| DeviceSession {
-			generation: 0,
-			profile: Arc::new(RwLock::new(context.profile.clone())),
-			foregrounds: Arc::new(RwLock::new(HashMap::new())),
-			redraw_notify: Arc::new(Notify::new()),
-			task: None,
-		});
+		let session = sessions.entry(context.device.clone()).or_insert_with(|| DeviceSession::new(context.profile.clone()));
 		let mut active_profile = session.profile.write().unwrap_or_else(|e| e.into_inner());
 		if *active_profile != context.profile {
 			*active_profile = context.profile.clone();
 			session.foregrounds.write().unwrap_or_else(|e| e.into_inner()).clear();
+			session.dirty_reset.store(true, Ordering::Relaxed);
 		}
 		drop(active_profile);
-		(session.foregrounds.clone(), session.redraw_notify.clone())
+		(session.foregrounds.clone(), session.fg_version.clone(), session.redraw_notify.clone())
 	};
 
 	let key = (context.controller.clone(), context.position);
@@ -298,6 +409,7 @@ pub fn set_slot_foreground(context: &Context, image: Option<RgbaImage>) {
 		}
 	}
 	drop(map);
+	fg_version.fetch_add(1, Ordering::Relaxed);
 	redraw_notify.notify_one();
 }
 
@@ -316,6 +428,8 @@ pub fn switch_profile(device: &str, new_profile: String) -> bool {
 	if *active_profile != new_profile {
 		*active_profile = new_profile;
 		session.foregrounds.write().unwrap_or_else(|e| e.into_inner()).clear();
+		session.fg_version.fetch_add(1, Ordering::Relaxed);
+		session.dirty_reset.store(true, Ordering::Relaxed);
 	}
 	drop(active_profile);
 	session.redraw_notify.notify_one();
@@ -324,12 +438,37 @@ pub fn switch_profile(device: &str, new_profile: String) -> bool {
 
 /// Stop deck background playback on a device while keeping foreground cache for the profile.
 pub fn stop_device(device: &str) {
-	let mut sessions = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
-	if let Some(session) = sessions.get_mut(device) {
-		if let Some(task) = session.task.take() {
-			task.abort();
+	let was_transparent = is_background_transparent(device);
+	let had_task = {
+		let mut sessions = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+		if let Some(session) = sessions.get_mut(device) {
+			let running = session.task.take().map(|task| {
+				let alive = !task.is_finished();
+				task.abort();
+				alive
+			});
+			session.dirty_reset.store(true, Ordering::Relaxed);
+			session.generation += 1;
+			running.unwrap_or(false)
+		} else {
+			false
 		}
-		session.generation += 1;
+	};
+	if had_task
+		&& let Some(caps) = DEVICES.get(device).and_then(|d| d.capabilities.clone())
+		&& caps.binary_batch
+		&& caps.hardware_background_layer
+	{
+		let device_id = device.to_owned();
+		tokio::spawn(async move {
+			let _ = crate::events::outbound::devices::write_hardware_background_clear(&device_id).await;
+		});
+	}
+	if was_transparent {
+		let device_id = device.to_owned();
+		tokio::spawn(async move {
+			let _ = crate::events::outbound::devices::device_background_did_change(&device_id, false).await;
+		});
 	}
 }
 
@@ -343,9 +482,308 @@ pub fn remove_device(device: &str) {
 	}
 }
 
-/// Start (or replace) full-deck background playback for a device/profile.
-pub fn start(device_id: String, profile: String, frames: Vec<RgbaImage>, fps: u8, bezel_gap_ratio: f32, include_encoders: bool) -> Result<(), anyhow::Error> {
-	if frames.is_empty() {
+struct PlaybackHandles {
+	device: String,
+	rects: Arc<Vec<SlotRect>>,
+	profile: Arc<RwLock<String>>,
+	policy: Arc<RwLock<KeyBackgroundPolicy>>,
+	policy_version: Arc<AtomicU64>,
+	foregrounds: Arc<RwLock<HashMap<SlotId, RgbaImage>>>,
+	fg_version: Arc<AtomicU64>,
+	redraw_notify: Arc<Notify>,
+	wake_notify: Arc<Notify>,
+	dirty_reset: Arc<AtomicBool>,
+	frame_delay: Duration,
+}
+
+async fn wait_for_next_tick(is_static: bool, next: &mut Instant, frame_delay: Duration, redraw_notify: &Notify, wake_notify: &Notify) {
+	if is_static {
+		tokio::select! {
+			_ = redraw_notify.notified() => {}
+			_ = wake_notify.notified() => {}
+			_ = tokio::time::sleep(Duration::from_secs(1)) => {}
+		}
+		return;
+	}
+	*next += frame_delay;
+	let now = Instant::now();
+	if *next < now {
+		*next = now;
+	}
+	tokio::select! {
+		_ = tokio::time::sleep_until(*next) => {}
+		_ = redraw_notify.notified() => {}
+		_ = wake_notify.notified() => {}
+	}
+}
+
+async fn run_hw_background_loop(handles: PlaybackHandles, data_urls: Vec<String>, hw_canvas: (u32, u32), hw_mask_rects: Vec<(u32, u32, u32, u32)>, hw_bg_rotation: u16, clamped_fps: u8) {
+	let (canvas_w, canvas_h) = hw_canvas;
+	let Ok(preencoded_bg_jpegs) = tokio::task::spawn_blocking(move || {
+		data_urls
+			.into_iter()
+			.take(450)
+			.filter_map(|url| {
+				let bg_frame = decode_data_url_rgba(&url).ok()?;
+				let prepared = prepare_hardware_bg_frame(&bg_frame, canvas_w, canvas_h, &hw_mask_rects);
+				crate::events::outbound::devices::encode_rgba_to_jpeg(&prepared, hw_bg_rotation).ok()
+			})
+			.collect::<Vec<_>>()
+	})
+	.await
+	else {
+		return;
+	};
+	if preencoded_bg_jpegs.is_empty() {
+		return;
+	}
+	log::info!(
+		"Using hardware 2-layer background mode on {} ({canvas_w}x{canvas_h}, {} pre-encoded frames @ {clamped_fps} fps)",
+		handles.device,
+		preencoded_bg_jpegs.len()
+	);
+
+	let mut next = Instant::now();
+	let mut index = 0usize;
+	let is_static = preencoded_bg_jpegs.len() == 1;
+	let mut last_sent_fg_hashes: Vec<Option<Option<u64>>> = vec![None; handles.rects.len()];
+	let mut last_bg_index: Option<usize> = None;
+	let mut cached_fg_ver = u64::MAX;
+	let mut cached_policy_ver = u64::MAX;
+
+	loop {
+		if !DEVICES.contains_key(&handles.device) {
+			return;
+		}
+		if is_device_sleeping(&handles.device) {
+			last_sent_fg_hashes.fill(None);
+			last_bg_index = None;
+			tokio::select! {
+				_ = handles.wake_notify.notified() => {}
+				_ = tokio::time::sleep(Duration::from_millis(500)) => {}
+			}
+			next = Instant::now();
+			continue;
+		}
+
+		let reset_triggered = handles.dirty_reset.swap(false, Ordering::Relaxed);
+		if reset_triggered {
+			last_sent_fg_hashes.fill(None);
+			last_bg_index = None;
+		}
+
+		let cur_fg_ver = handles.fg_version.load(Ordering::Relaxed);
+		let cur_policy_ver = handles.policy_version.load(Ordering::Relaxed);
+		if cur_fg_ver != cached_fg_ver || cur_policy_ver != cached_policy_ver || reset_triggered {
+			let active_profile = handles.profile.read().unwrap_or_else(|e| e.into_inner()).clone();
+			let active_policy = handles.policy.read().unwrap_or_else(|e| e.into_inner()).clone();
+			let fg_snapshot = handles.foregrounds.read().unwrap_or_else(|e| e.into_inner()).clone();
+			let rects_for_fg = handles.rects.clone();
+			let prev_fg_hashes = last_sent_fg_hashes.clone();
+			let device_clone = handles.device.clone();
+
+			if let Ok((fg_updates, next_fg_hashes)) = tokio::task::spawn_blocking(move || {
+				let mut updates = Vec::new();
+				let mut updated_hashes = prev_fg_hashes;
+				for (slot_idx, rect) in rects_for_fg.iter().enumerate() {
+					let slot_key = (rect.controller.clone(), rect.position);
+					let styled_opt = fg_snapshot.get(&slot_key).map(|fg| {
+						let styled = apply_key_background_policy(fg, &active_policy);
+						if styled.width() == rect.pixel_width && styled.height() == rect.pixel_height {
+							styled
+						} else {
+							image::imageops::resize(&styled, rect.pixel_width, rect.pixel_height, FilterType::Triangle)
+						}
+					});
+					let next_hash = styled_opt.as_ref().map(hash_rgba);
+					if updated_hashes[slot_idx] == Some(next_hash) {
+						continue;
+					}
+					updated_hashes[slot_idx] = Some(next_hash);
+					updates.push(crate::events::outbound::devices::RawSlotUpdate {
+						context: Context {
+							device: device_clone.clone(),
+							profile: active_profile.clone(),
+							controller: rect.controller.clone(),
+							position: rect.position,
+						},
+						rgba: styled_opt,
+					});
+				}
+				(updates, updated_hashes)
+			})
+			.await
+			{
+				last_sent_fg_hashes = next_fg_hashes;
+				cached_fg_ver = cur_fg_ver;
+				cached_policy_ver = cur_policy_ver;
+				if !fg_updates.is_empty()
+					&& let Err(error) = crate::events::outbound::devices::write_foreground_png_batch(&handles.device, fg_updates).await
+				{
+					log::warn!("Failed to write hardware foreground PNG batch: {error}");
+					return;
+				}
+			}
+		}
+
+		let frame_idx = index % preencoded_bg_jpegs.len();
+		if last_bg_index != Some(frame_idx) {
+			if let Err(error) = crate::events::outbound::devices::write_hardware_background_frame(&handles.device, preencoded_bg_jpegs[frame_idx].clone()).await {
+				log::warn!("Failed to write hardware background frame: {error}");
+				return;
+			}
+			last_bg_index = Some(frame_idx);
+		}
+
+		if !is_static {
+			index = (index + 1) % preencoded_bg_jpegs.len();
+		}
+		wait_for_next_tick(is_static, &mut next, handles.frame_delay, &handles.redraw_notify, &handles.wake_notify).await;
+	}
+}
+
+async fn run_sw_background_loop(handles: PlaybackHandles, data_urls: Vec<String>) {
+	let rects_for_slice = handles.rects.clone();
+	let Ok(presliced_frames) = tokio::task::spawn_blocking(move || {
+		data_urls
+			.into_iter()
+			.take(180)
+			.filter_map(|url| {
+				let bg_frame = decode_data_url_rgba(&url).ok()?;
+				Some(rects_for_slice.iter().map(|rect| slice_slot_rgba(&bg_frame, rect)).collect::<Vec<_>>())
+			})
+			.collect::<Vec<_>>()
+	})
+	.await
+	else {
+		return;
+	};
+	if presliced_frames.is_empty() {
+		return;
+	}
+	let presliced_frames = Arc::new(presliced_frames);
+
+	let mut next = Instant::now();
+	let mut index = 0usize;
+	let is_static = presliced_frames.len() == 1;
+	let mut last_sent_hashes: Vec<Option<u64>> = vec![None; handles.rects.len()];
+	let mut cached_fg_ver = u64::MAX;
+	let mut cached_policy_ver = u64::MAX;
+	let mut styled_slots: Arc<Vec<Option<RgbaImage>>> = Arc::new(vec![None; handles.rects.len()]);
+
+	loop {
+		if !DEVICES.contains_key(&handles.device) {
+			return;
+		}
+		if is_device_sleeping(&handles.device) {
+			last_sent_hashes.fill(None);
+			tokio::select! {
+				_ = handles.wake_notify.notified() => {}
+				_ = tokio::time::sleep(Duration::from_millis(500)) => {}
+			}
+			next = Instant::now();
+			continue;
+		}
+
+		if handles.dirty_reset.swap(false, Ordering::Relaxed) {
+			last_sent_hashes.fill(None);
+		}
+
+		let cur_fg_ver = handles.fg_version.load(Ordering::Relaxed);
+		let cur_policy_ver = handles.policy_version.load(Ordering::Relaxed);
+		if cur_fg_ver != cached_fg_ver || cur_policy_ver != cached_policy_ver {
+			let active_policy = handles.policy.read().unwrap_or_else(|e| e.into_inner()).clone();
+			let fg_snapshot = handles.foregrounds.read().unwrap_or_else(|e| e.into_inner()).clone();
+			let rects_for_fg = handles.rects.clone();
+			if let Ok(rebuilt) = tokio::task::spawn_blocking(move || {
+				rects_for_fg
+					.iter()
+					.map(|rect| {
+						let slot_key = (rect.controller.clone(), rect.position);
+						fg_snapshot.get(&slot_key).map(|fg| {
+							let styled = apply_key_background_policy(fg, &active_policy);
+							if styled.width() == rect.pixel_width && styled.height() == rect.pixel_height {
+								styled
+							} else {
+								image::imageops::resize(&styled, rect.pixel_width, rect.pixel_height, FilterType::Triangle)
+							}
+						})
+					})
+					.collect::<Vec<_>>()
+			})
+			.await
+			{
+				styled_slots = Arc::new(rebuilt);
+				cached_fg_ver = cur_fg_ver;
+				cached_policy_ver = cur_policy_ver;
+			}
+		}
+
+		let active_profile = handles.profile.read().unwrap_or_else(|e| e.into_inner()).clone();
+		let frame_idx = index % presliced_frames.len();
+		let frames_ref = presliced_frames.clone();
+		let styled_ref = styled_slots.clone();
+		let rects_ref = handles.rects.clone();
+		let prev_hashes = last_sent_hashes.clone();
+		let device_clone = handles.device.clone();
+
+		let Ok((dirty_slots, next_hashes)) = tokio::task::spawn_blocking(move || {
+			let frame_tiles = &frames_ref[frame_idx];
+			let mut dirty = Vec::with_capacity(rects_ref.len());
+			let mut updated_hashes = prev_hashes;
+			for (slot_idx, rect) in rects_ref.iter().enumerate() {
+				let base_tile = &frame_tiles[slot_idx];
+				let styled_fg = styled_ref[slot_idx].as_ref();
+				let composed = composite_presliced_tile(base_tile, styled_fg);
+				let hash = hash_rgba(&composed);
+				if updated_hashes[slot_idx] == Some(hash) {
+					continue;
+				}
+				updated_hashes[slot_idx] = Some(hash);
+				dirty.push(crate::events::outbound::devices::RawSlotUpdate {
+					context: Context {
+						device: device_clone.clone(),
+						profile: active_profile.clone(),
+						controller: rect.controller.clone(),
+						position: rect.position,
+					},
+					rgba: Some(composed),
+				});
+			}
+			(dirty, updated_hashes)
+		})
+		.await
+		else {
+			return;
+		};
+		last_sent_hashes = next_hashes;
+
+		if !dirty_slots.is_empty()
+			&& let Err(error) = crate::events::outbound::devices::write_image_batch_raw(&handles.device, dirty_slots).await
+		{
+			log::warn!("Failed to write deck background frame batch: {error}");
+			return;
+		}
+
+		if !is_static {
+			index = (index + 1) % presliced_frames.len();
+		}
+		wait_for_next_tick(is_static, &mut next, handles.frame_delay, &handles.redraw_notify, &handles.wake_notify).await;
+	}
+}
+
+/// Start (or replace) full-deck background playback directly from encoded data URLs,
+/// decoding one frame at a time to avoid peak RGBA memory spikes for longer loops (e.g. 360 frames @ 30fps).
+pub fn start_from_data_urls(
+	device_id: String,
+	profile: String,
+	data_urls: Vec<String>,
+	fps: u8,
+	bezel_gap_ratio: f32,
+	include_encoders: bool,
+	policy: KeyBackgroundPolicy,
+) -> Result<(), anyhow::Error> {
+	if data_urls.is_empty() {
 		stop_device(&device_id);
 		return Ok(());
 	}
@@ -359,19 +797,14 @@ pub fn start(device_id: String, profile: String, frames: Vec<RgbaImage>, fps: u8
 		return Ok(());
 	}
 
+	let prev_transparent = is_background_transparent(&device_id);
+	let next_transparent = policy.is_transparent();
 	let clamped_fps = fps.clamp(1, 30);
 	let frame_delay = Duration::from_millis((1000u64 / u64::from(clamped_fps)).max(33));
-	let frames = Arc::new(frames);
 
-	let (generation, profile_handle, foregrounds, redraw_notify) = {
+	let (generation, profile_handle, policy_handle, policy_version, foregrounds, fg_version, redraw_notify, wake_notify, dirty_reset) = {
 		let mut sessions = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
-		let session = sessions.entry(device_id.clone()).or_insert_with(|| DeviceSession {
-			generation: 0,
-			profile: Arc::new(RwLock::new(profile.clone())),
-			foregrounds: Arc::new(RwLock::new(HashMap::new())),
-			redraw_notify: Arc::new(Notify::new()),
-			task: None,
-		});
+		let session = sessions.entry(device_id.clone()).or_insert_with(|| DeviceSession::new(profile.clone()));
 		if let Some(task) = session.task.take() {
 			task.abort();
 		}
@@ -379,79 +812,68 @@ pub fn start(device_id: String, profile: String, frames: Vec<RgbaImage>, fps: u8
 		if *active_profile != profile {
 			*active_profile = profile.clone();
 			session.foregrounds.write().unwrap_or_else(|e| e.into_inner()).clear();
+			session.fg_version.fetch_add(1, Ordering::Relaxed);
 		}
 		drop(active_profile);
+		*session.policy.write().unwrap_or_else(|e| e.into_inner()) = policy;
+		session.policy_version.fetch_add(1, Ordering::Relaxed);
+		session.dirty_reset.store(true, Ordering::Relaxed);
 		session.generation += 1;
-		(session.generation, session.profile.clone(), session.foregrounds.clone(), session.redraw_notify.clone())
+		(
+			session.generation,
+			session.profile.clone(),
+			session.policy.clone(),
+			session.policy_version.clone(),
+			session.foregrounds.clone(),
+			session.fg_version.clone(),
+			session.redraw_notify.clone(),
+			session.wake_notify.clone(),
+			session.dirty_reset.clone(),
+		)
 	};
 
-	let device_for_task = device_id.clone();
+	let caps = descriptor.capabilities.clone().unwrap_or_default();
+	let use_hw_bg_layer = caps.binary_batch && caps.hardware_background_layer;
+	let hw_canvas = descriptor
+		.layout
+		.as_ref()
+		.map(|l| (u32::from(l.canvas.width.max(1)), u32::from(l.canvas.height.max(1))))
+		.unwrap_or((800, 480));
+	let hw_mask_rects: Vec<(u32, u32, u32, u32)> = if !include_encoders {
+		descriptor
+			.layout
+			.as_ref()
+			.map(|l| {
+				l.surfaces
+					.iter()
+					.filter(|s| matches!(s.kind, Some(DeviceLayoutSurfaceKind::TouchStrip)))
+					.map(|s| (u32::from(s.x), u32::from(s.y), u32::from(s.width), u32::from(s.height)))
+					.collect()
+			})
+			.unwrap_or_default()
+	} else {
+		Vec::new()
+	};
+	let hw_bg_rotation = caps.key_rotation.unwrap_or(0);
+
+	let handles = PlaybackHandles {
+		device: device_id.clone(),
+		rects: Arc::new(rects),
+		profile: profile_handle,
+		policy: policy_handle,
+		policy_version,
+		foregrounds,
+		fg_version,
+		redraw_notify,
+		wake_notify,
+		dirty_reset,
+		frame_delay,
+	};
 	let task = tokio::spawn(async move {
-		let mut next = Instant::now();
-		let mut index = 0usize;
-		let is_static = frames.len() == 1;
-
-		loop {
-			if !DEVICES.contains_key(&device_for_task) {
-				return;
-			}
-
-			let sleeping = is_device_sleeping(&device_for_task);
-			if !sleeping {
-				let bg_frame = &frames[index % frames.len()];
-				let active_profile = profile_handle.read().unwrap_or_else(|e| e.into_inner()).clone();
-				let fg_snapshot = foregrounds.read().unwrap_or_else(|e| e.into_inner()).clone();
-				let mut rendered_slots = Vec::with_capacity(rects.len());
-				for rect in &rects {
-					let fg = fg_snapshot.get(&(rect.controller.clone(), rect.position));
-					let composed = compose_slot_rgba(bg_frame, rect, fg);
-					if let Ok(data_url) = encode_jpeg_data_url(&composed) {
-						rendered_slots.push((
-							Context {
-								device: device_for_task.clone(),
-								profile: active_profile.clone(),
-								controller: rect.controller.clone(),
-								position: rect.position,
-							},
-							Some(data_url),
-						));
-					}
-				}
-
-				if let Err(error) = crate::events::outbound::devices::write_image_batch(&device_for_task, rendered_slots).await {
-					log::warn!("Failed to write deck background frame batch: {error}");
-					return;
-				}
-			}
-
-			if is_static {
-				let mut was_sleeping = sleeping;
-				// Static wallpaper: redraw immediately when foreground overlays change, or re-render after wake from sleep.
-				loop {
-					tokio::select! {
-						_ = redraw_notify.notified() => break,
-						_ = tokio::time::sleep(Duration::from_secs(1)) => {
-							if !DEVICES.contains_key(&device_for_task) {
-								return;
-							}
-							let now_sleeping = is_device_sleeping(&device_for_task);
-							if was_sleeping && !now_sleeping {
-								break;
-							}
-							was_sleeping = now_sleeping;
-						}
-					}
-				}
-				continue;
-			}
-
-			index = (index + 1) % frames.len();
-			next += frame_delay;
-			let now = Instant::now();
-			if next < now {
-				next = now;
-			}
-			tokio::time::sleep_until(next).await;
+		if use_hw_bg_layer {
+			run_hw_background_loop(handles, data_urls, hw_canvas, hw_mask_rects, hw_bg_rotation, clamped_fps).await;
+		} else {
+			run_sw_background_loop(handles, data_urls).await;
 		}
 	});
 
@@ -462,6 +884,14 @@ pub fn start(device_id: String, profile: String, frames: Vec<RgbaImage>, fps: u8
 		session.task = Some(task.abort_handle());
 	} else {
 		task.abort();
+	}
+	drop(sessions);
+
+	if prev_transparent != next_transparent {
+		let notify_device = device_id;
+		tokio::spawn(async move {
+			let _ = crate::events::outbound::devices::device_background_did_change(&notify_device, next_transparent).await;
+		});
 	}
 
 	Ok(())
@@ -603,6 +1033,7 @@ mod tests {
 			capabilities: Some(crate::shared::DeviceCapabilities {
 				batch_images: false,
 				has_display: Some(false),
+				..Default::default()
 			}),
 		};
 		assert!(!device_supports_background(&pedal));
@@ -625,6 +1056,7 @@ mod tests {
 			capabilities: Some(crate::shared::DeviceCapabilities {
 				batch_images: false,
 				has_display: Some(false),
+				..Default::default()
 			}),
 		};
 		assert!(!device_supports_background(&headless_pad));
@@ -667,5 +1099,23 @@ mod tests {
 		};
 		let plus_xl_rects = resolve_slot_rects(&plus_xl, 0.2, true);
 		assert!(plus_xl_rects.iter().any(|r| r.controller == "Keypad" && r.pixel_width == 192 && r.pixel_height == 192));
+	}
+
+	#[test]
+	fn hash_rgba_detects_single_pixel_change() {
+		let img1 = RgbaImage::from_pixel(16, 16, Rgba([10, 20, 30, 255]));
+		let mut img2 = img1.clone();
+		assert_eq!(hash_rgba(&img1), hash_rgba(&img2));
+		img2.put_pixel(7, 7, Rgba([11, 20, 30, 255]));
+		assert_ne!(hash_rgba(&img1), hash_rgba(&img2));
+	}
+
+	#[test]
+	fn prepare_hardware_bg_frame_resizes_and_masks_touchstrip() {
+		let src = RgbaImage::from_pixel(40, 24, Rgba([200, 100, 50, 255]));
+		let out = prepare_hardware_bg_frame(&src, 80, 48, &[(0, 32, 80, 16)]);
+		assert_eq!(out.dimensions(), (80, 48));
+		assert_eq!(*out.get_pixel(10, 10), Rgba([200, 100, 50, 255]));
+		assert_eq!(*out.get_pixel(10, 40), Rgba([0, 0, 0, 255]));
 	}
 }

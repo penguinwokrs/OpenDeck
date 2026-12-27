@@ -133,6 +133,8 @@
 	$: effectiveBackground = resolveEffectiveBackground(profile?.background, deviceBackground);
 	$: backgroundActive = deviceSupportsBackground(device) && Boolean(effectiveBackground?.enabled && effectiveBackground?.source);
 	$: encoderBackgroundActive = backgroundActive && (effectiveBackground?.includeEncoders ?? true);
+	$: keyBgMode = effectiveBackground?.keyBgMode ?? "transparent";
+	$: keyBgOpacity = effectiveBackground?.keyBgOpacity ?? 0;
 	$: backgroundPreviewUrl = backgroundActive ? getBackgroundPreviewUrl(effectiveBackground?.source) : "";
 	let bgMediaWidth = 0;
 	let bgMediaHeight = 0;
@@ -534,6 +536,8 @@
 									directSize
 									isCircle={control.shape == "circle"}
 									backgroundActive={encoderBackgroundActive}
+									{keyBgMode}
+									{keyBgOpacity}
 									label={controlLabel(control)}
 									tabindex={flatIndexFromRowCol(focusedRow, focusedCol) === index ? 0 : -1}
 								/>
@@ -571,6 +575,8 @@
 									isTouchPanelZone={isTouchStripControl(control)}
 									showButtonIndicator={showButtonIndicator(control)}
 									{backgroundActive}
+									{keyBgMode}
+									{keyBgOpacity}
 									label={controlLabel(control)}
 									tabindex={flatIndexFromRowCol(focusedRow, focusedCol) === index ? 0 : -1}
 								/>
@@ -625,6 +631,8 @@
 								{handlePaste}
 								size={device.id.startsWith("sd-") && device.rows == 4 && device.columns == 8 ? 192 : 144}
 								{backgroundActive}
+								{keyBgMode}
+								{keyBgOpacity}
 								label="{$t('device_view.key')} {String.fromCharCode(65 + r)}{c + 1}"
 								tabindex={focusedRow === r && focusedCol === c ? 0 : -1}
 							/>
@@ -644,6 +652,8 @@
 						{handlePaste}
 						size={device.id.startsWith("sd-") && device.rows == 4 && device.columns == 8 ? 192 : 144}
 						backgroundActive={encoderBackgroundActive}
+						{keyBgMode}
+						{keyBgOpacity}
 						label="{$t('device_view.encoder')} {i + 1}"
 						tabindex={focusedRow === encoderRowIndex && focusedCol === i ? 0 : -1}
 					/>
